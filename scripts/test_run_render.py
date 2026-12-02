@@ -1,3 +1,5 @@
+import gzip
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +9,15 @@ import run_render
 
 
 class FitTest(unittest.TestCase):
+    def test_first_encode_budget_uses_clip_length_and_end_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.json.gz"
+            clip.write_bytes(gzip.compress(json.dumps({"length": 1200, "actors": []}).encode()))
+            full = run_render.source_video_kbps(clip, None, 9.0)
+            short = run_render.source_video_kbps(clip, 30.0, 9.0)
+            self.assertEqual(full, int(run_render.video_kbps(60.0, 9.0) * 0.9))
+            self.assertGreater(short, full)
+
     def test_fitting_renderer_mp4_is_copied_without_second_encode(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

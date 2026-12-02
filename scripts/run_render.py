@@ -189,6 +189,15 @@ def clip_names(clip: Path) -> list[str]:
     return [str(a.get("name", "")) for a in doc.get("actors", []) if isinstance(a, dict) and a.get("name")]
 
 
+def source_video_kbps(clip: Path, end: float | None, max_mb: float) -> int:
+    """Budget the first encode for Discord. Leave room for the renderer's 160k AAC and MP4 overhead."""
+    doc = json.loads(gzip.decompress(clip.read_bytes()).decode("utf-8"))
+    seconds = max(1.0, float(doc["length"]) / 20.0)
+    if end is not None:
+        seconds = min(seconds, end)
+    return max(MIN_VKBPS, int(video_kbps(seconds, max_mb) * 0.9))
+
+
 def render(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser()
@@ -239,8 +248,9 @@ def render(argv: list[str]) -> int:
     if len(d) == 2:  # (samples, shadow_size)
         renderer.Renderer.__init__.__defaults__ = (d[0], o["shadow"])
     raw_mp4 = tmp / "render.mp4"
+    raw_kbps = source_video_kbps(Path(a.clip), o["end"], o["maxMb"])
     args = ["--clip", a.clip, "--skins", a.skins, "--world-db", a.world_db, "--cache", a.cache, "--out", str(raw_mp4),
-            "--fps", str(o["fps"]), "--size", o["size"], "--msaa", str(o["msaa"]), "--crf", "16", "--preset", "veryfast",
+            "--fps", str(o["fps"]), "--size", o["size"], "--msaa", str(o["msaa"]), "--vbitrate", f"{raw_kbps}k", "--preset", "veryfast",
             "--tmp", str(tmp / "cliprender")]
     if o["view"] == "split":
         args.append("--split")
