@@ -15,7 +15,7 @@ the renderer itself. Nothing fetched here is cached by Actions or leaves the run
 
 render.json (optional, inside the encrypted clip input, written by the bot):
   {"view": "auto" | "split" | "server" | "player", "viewOf": <player name or null>, "maxMb": 9.0,
-   "size": "1280x720", "fps": 30, "msaa": 4, "shadow": 1024, "end": <seconds, tests only>}
+   "size": "1280x720", "fps": 30, "msaa": 4, "shadow": 1024, "start": <seconds>, "end": <seconds>}
   --set key=value (the workflow's CPU settings) wins over render.json.
   auto = SERVER | <viewOf>'s view side by side when the clip has two or more players, else the server view alone.
 
@@ -93,12 +93,15 @@ def clean_opts(raw: object, names: list[str]) -> dict:
     fps = o.get("fps") if o.get("fps") in (20, 24, 25, 30, 60) else DEFAULTS["fps"]
     msaa = o.get("msaa") if o.get("msaa") in (0, 1, 2, 4, 8) else DEFAULTS["msaa"]
     shadow = o.get("shadow") if o.get("shadow") in (512, 1024, 2048, 4096) else DEFAULTS["shadow"]
-    end = o.get("end") if isinstance(o.get("end"), (int, float)) and 0 < o.get("end") <= 600 else None
+    start = o.get("start") if isinstance(o.get("start"), (int, float)) and not isinstance(o.get("start"), bool) and 0 <= o.get("start") < 600 else None
+    end = o.get("end") if isinstance(o.get("end"), (int, float)) and not isinstance(o.get("end"), bool) and 0 < o.get("end") <= 600 else None
+    if start is not None and end is not None and start >= end:
+        start = None
     if view == "auto":
         view = "split" if len(names) >= 2 else "server"
     if view == "split" and len(names) < 2:
         view = "server"
-    return {"view": view, "viewOf": view_of, "maxMb": max_mb, "size": size, "fps": fps, "msaa": msaa, "shadow": shadow, "end": end}
+    return {"view": view, "viewOf": view_of, "maxMb": max_mb, "size": size, "fps": fps, "msaa": msaa, "shadow": shadow, "start": start, "end": end}
 
 
 def parse_sets(items: list[str]) -> dict:
@@ -190,12 +193,14 @@ def clip_names(clip: Path) -> list[str]:
     return [str(a.get("name", "")) for a in doc.get("actors", []) if isinstance(a, dict) and a.get("name")]
 
 
-def source_video_kbps(clip: Path, end: float | None, max_mb: float) -> int:
+def source_video_kbps(clip: Path, start: float | None, end: float | None, max_mb: float) -> int:
     """Budget the first encode for Discord. Leave room for the renderer's 160k AAC and MP4 overhead."""
     doc = json.loads(gzip.decompress(clip.read_bytes()).decode("utf-8"))
     seconds = max(1.0, float(doc["length"]) / 20.0)
     if end is not None:
         seconds = min(seconds, end)
+    if start is not None:
+        seconds = max(1.0, seconds - start)
     return max(MIN_VKBPS, int(video_kbps(seconds, max_mb) * 0.9))
 
 
@@ -231,7 +236,8 @@ def render(argv: list[str]) -> int:
     if a.max_mb:
         o["maxMb"] = min(24.0, max(1.0, a.max_mb))
     print(f"render: {len(names)} players, view {o['view']}{' of ' + o['viewOf'] if o['viewOf'] else ''}, {o['size']} @ {o['fps']}, "
-          f"msaa {o['msaa']}, shadow {o['shadow']}{', end ' + str(o['end']) + ' s' if o['end'] else ''}", flush=True)
+          f"msaa {o['msaa']}, shadow {o['shadow']}{', start ' + str(o['start']) + ' s' if o['start'] is not None else ''}"
+          f"{', end ' + str(o['end']) + ' s' if o['end'] else ''}", flush=True)
     mc = Path(os.environ["MINECRAFT_DIR"]).resolve()
     run_export.prepare(mc)
     tool = kit / "tools" / "cliprender"
@@ -249,7 +255,7 @@ def render(argv: list[str]) -> int:
     if len(d) == 2:  # (samples, shadow_size)
         renderer.Renderer.__init__.__defaults__ = (d[0], o["shadow"])
     raw_mp4 = tmp / "render.mp4"
-    raw_kbps = source_video_kbps(Path(a.clip), o["end"], o["maxMb"])
+    raw_kbps = source_video_kbps(Path(a.clip), o["start"], o["end"], o["maxMb"])
     args = ["--clip", a.clip, "--skins", a.skins, "--world-db", a.world_db, "--cache", a.cache, "--out", str(raw_mp4),
             "--fps", str(o["fps"]), "--size", o["size"], "--msaa", str(o["msaa"]), "--vbitrate", f"{raw_kbps}k", "--preset", "veryfast",
             "--tmp", str(tmp / "cliprender")]
@@ -259,6 +265,8 @@ def render(argv: list[str]) -> int:
         args += ["--view", "player"]
     if o["viewOf"] and o["view"] in ("split", "player"):
         args += ["--view-of", o["viewOf"]]
+    if o["start"] is not None:
+        args += ["--start", str(o["start"])]
     if o["end"]:
         args += ["--end", str(o["end"])]
     sys.argv = ["render_clip.py", *args]

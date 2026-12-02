@@ -13,10 +13,19 @@ class FitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             clip = Path(tmp) / "clip.json.gz"
             clip.write_bytes(gzip.compress(json.dumps({"length": 1200, "actors": []}).encode()))
-            full = run_render.source_video_kbps(clip, None, 9.0)
-            short = run_render.source_video_kbps(clip, 30.0, 9.0)
+            full = run_render.source_video_kbps(clip, None, None, 9.0)
+            short = run_render.source_video_kbps(clip, None, 30.0, 9.0)
+            fight = run_render.source_video_kbps(clip, 20.0, 40.0, 9.0)
             self.assertEqual(full, int(run_render.video_kbps(60.0, 9.0) * 0.9))
             self.assertGreater(short, full)
+            self.assertEqual(fight, int(run_render.video_kbps(20.0, 9.0) * 0.9))
+
+    def test_player_window_is_validated_before_renderer_receives_it(self):
+        opts = run_render.clean_opts({"start": 12, "end": 32}, ["Player"])
+        self.assertEqual((opts["start"], opts["end"]), (12, 32))
+        self.assertIsNone(run_render.clean_opts({"start": 45, "end": 20}, ["Player"])["start"])
+        self.assertIsNone(run_render.clean_opts({"start": True, "end": 20}, ["Player"])["start"])
+        self.assertIsNone(run_render.clean_opts({"start": -1, "end": 20}, ["Player"])["start"])
 
     def test_fitting_renderer_mp4_is_copied_without_second_encode(self):
         with tempfile.TemporaryDirectory() as tmp:
