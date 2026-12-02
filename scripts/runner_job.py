@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -121,13 +122,20 @@ def download(job: dict, name: str) -> bytes:
     req = urllib.request.Request(f"{job['base']}/runner/v1/input/{name}",
                                  headers={"Authorization": f"Bearer {job['token']}", "User-Agent": "trove-cam-runner"})
     limit = MAX_INPUT[name] + (1 << 20)
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:  # noqa: S310 (https only, checked in check_payload)
-            data = r.read(limit + 1)
-    except urllib.error.HTTPError as e:
-        die(f"{name}: HTTP {e.code}")
-    except Exception as e:  # noqa: BLE001
-        die(f"{name}: download failed ({type(e).__name__})")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:  # noqa: S310 (https only, checked in check_payload)
+                data = r.read(limit + 1)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                die(f"{name}: HTTP {e.code}")
+            print(f"{name}: transient HTTP {e.code}, retry {attempt + 1}/2", flush=True)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt == 2:
+                die(f"{name}: download failed after 3 tries ({type(e).__name__})")
+            print(f"{name}: transport retry {attempt + 1}/2 ({type(e).__name__})", flush=True)
+        time.sleep(2 ** attempt)
     if len(data) > limit:
         die(f"{name}: too large")
     return data

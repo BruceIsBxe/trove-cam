@@ -47,9 +47,9 @@ MIN_VKBPS = 300
 # CPU (Mesa llvmpipe, 4 vCPU GitHub runner) budget, measured 2026-11-28 on a 3-player 60 s clip, SERVER | player split at
 # 1280x720 (90-frame bench, s a frame): msaa 4 + shadow 4096 0.84 (cliprender's default map: the full render timed out at
 # 25 min), msaa 4 + 1024 0.43, msaa 2 + 2048 0.53, msaa 2 + 1024 0.43, msaa 0 + 1024 0.26, msaa 0 + 4096 0.64.
-# The shadow map (drawn per view per frame) is the cost; MSAA 4 costs no more than 2. Chosen: msaa 4 + shadow 1024 =
-# full render 730 s + encode 44 s for 60 s (about 6.5 min for a 30 s report clip).
-DEFAULTS = {"fps": 30, "msaa": 4, "shadow": 1024}
+# The shadow map (drawn per view per frame) is the cost; MSAA 4 costs no more than 2. The old msaa 4 + shadow 1024
+# took 730 s + 44 s encode for 60 s. New defaults prioritize turnaround; measure a full live clip before quoting a speedup.
+DEFAULTS = {"fps": 24, "msaa": 0, "shadow": 512}
 
 
 def probe() -> int:
@@ -85,10 +85,10 @@ def clean_opts(raw: object, names: list[str]) -> dict:
         max_mb = min(24.0, max(1.0, float(o.get("maxMb", 9.0))))
     except (TypeError, ValueError):
         max_mb = 9.0
-    size = o.get("size") if isinstance(o.get("size"), str) and SIZE.match(o.get("size")) else "1280x720"
+    size = o.get("size") if isinstance(o.get("size"), str) and SIZE.match(o.get("size")) else "960x540"
     w, h = (int(v) for v in size.split("x"))
     if not (320 <= w <= 1920 and 240 <= h <= 1080) or w % 4 or h % 2:
-        size = "1280x720"
+        size = "960x540"
     fps = o.get("fps") if o.get("fps") in (20, 24, 25, 30, 60) else DEFAULTS["fps"]
     msaa = o.get("msaa") if o.get("msaa") in (0, 1, 2, 4, 8) else DEFAULTS["msaa"]
     shadow = o.get("shadow") if o.get("shadow") in (512, 1024, 2048, 4096) else DEFAULTS["shadow"]
@@ -110,6 +110,13 @@ def parse_sets(items: list[str]) -> dict:
         except ValueError:
             continue
     return out
+
+
+def effective_sets(items: list[str]) -> dict:
+    settings = parse_sets(items)
+    # The original workflow embeds this exact software-renderer baseline. Migrate it without changing a workflow file;
+    # a custom RENDER_SET variable still takes precedence.
+    return {"fps": 24, "msaa": 0, "shadow": 512} if settings == {"fps": 30, "msaa": 4, "shadow": 1024} else settings
 
 
 def video_kbps(seconds: float, max_mb: float) -> int:
@@ -203,7 +210,8 @@ def render(argv: list[str]) -> int:
             raw = json.loads(Path(a.opts).read_text(encoding="utf-8"))
         except ValueError:
             raw = {}
-    o = clean_opts({**(raw if isinstance(raw, dict) else {}), **parse_sets(a.set)}, names)
+    settings = effective_sets(a.set)
+    o = clean_opts({**(raw if isinstance(raw, dict) else {}), **settings}, names)
     if a.max_mb:
         o["maxMb"] = min(24.0, max(1.0, a.max_mb))
     print(f"render: {len(names)} players, view {o['view']}{' of ' + o['viewOf'] if o['viewOf'] else ''}, {o['size']} @ {o['fps']}, "
