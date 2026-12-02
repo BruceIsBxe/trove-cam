@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import threading
 import shutil
 import subprocess
 import sys
@@ -295,7 +296,19 @@ def main(argv: list[str]) -> int:
         return probe()
     if not argv:
         raise SystemExit(__doc__)
-    return render(argv)
+    # A teleport can produce a pathological world region. Do not hold the one-at-a-time
+    # bot render queue for the workflow's full 28 minutes if scene setup stalls.
+    limit = max(1, int(os.environ.get("TROVE_RENDER_TIMEOUT_S", "480")))
+    def timed_out():
+        print(f"render: timed out after {limit}s", flush=True)
+        os._exit(124)  # stop even when a native mesher or OpenGL call is stuck
+    timer = threading.Timer(limit, timed_out)
+    timer.daemon = True
+    timer.start()
+    try:
+        return render(argv)
+    finally:
+        timer.cancel()
 
 
 if __name__ == "__main__":
