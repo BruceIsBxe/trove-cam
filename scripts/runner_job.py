@@ -6,11 +6,16 @@ PRIVACY: this repository is public, so is the Actions log. This script prints st
 kept in a 0600 file under $RUNNER_TEMP, never in the log or in $GITHUB_ENV.
 
   runner_job.py open <map|bundle|render>  decrypt + check the payload, write $RUNNER_TEMP/job.json, export KIT_SHA
+  runner_job.py prefetch [--cache <file>]  download only (no key needed): the ciphertext of every input of the job that is
+                                          not in the kit cache file, all at once, to work/.prefetch-<name>.age. render.yml
+                                          runs it in the background while the tools install; fetch then uses those files.
+                                          A failed or missing prefetch is not an error: fetch downloads what is missing.
   runner_job.py fetch <name> <dest> [--cache <file>]
                                           GET <base>/runner/v1/input/<name> (Authorization: Bearer <token>), the body is age
                                           to this runner; decrypt, check its sha256 against the payload, write <dest>.
                                           --cache: use that ciphertext file when it is there (kit cache), else save the
                                           downloaded ciphertext there (it stays encrypted to this runner).
+                                          A prefetched work/.prefetch-<name>.age is used first when it checks out.
 Env: PAYLOAD, CAM_RUNNER_AGE_IDENTITY (repository secret), GITHUB_ENV, RUNNER_TEMP.
 """
 from __future__ import annotations
@@ -43,7 +48,7 @@ def job_file() -> Path:
     return Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "trove-job.json"
 
 
-def age_decrypt(blob: bytes) -> bytes:
+def age_decrypt(blob: bytes, fatal: bool = True) -> bytes | None:
     identity = os.environ.get("CAM_RUNNER_AGE_IDENTITY", "").strip()
     if not identity:
         die("CAM_RUNNER_AGE_IDENTITY secret is not set")
@@ -54,6 +59,8 @@ def age_decrypt(blob: bytes) -> bytes:
             f.write(identity + "\n")
         r = subprocess.run(["age", "-d", "-i", idf], input=blob, capture_output=True)
     if r.returncode != 0:
+        if not fatal:
+            return None
         die("cannot decrypt (wrong recipient or corrupted)")
     return r.stdout
 
@@ -142,26 +149,32 @@ def download(job: dict, name: str) -> bytes:
     return data
 
 
+def staged_file(name: str) -> Path:
+    return Path("work") / f".prefetch-{name}.age"
+
+
 def checked_input(job: dict, name: str, cache: str | None = None, staged: Path | None = None) -> tuple[bytes, bytes]:
     meta = job["inputs"][name]
-    blob = None
-    source = staged if staged and staged.is_file() else Path(cache) if cache and Path(cache).is_file() else None
-    if source:
+    blob = plain = used = None
+    for label, source in (("prefetched", staged), ("from cache", Path(cache) if cache else None)):
+        if not source or not source.is_file():
+            continue
         blob = source.read_bytes()
-        plain = age_decrypt(blob)
-        if hashlib.sha256(plain).hexdigest() != meta["sha256"] or len(plain) != meta["bytes"]:
-            blob = None  # stale cache entry: fetch it
-        else:
-            print(f"{name}: {'prefetched' if source == staged else 'from cache'}", flush=True)
+        plain = age_decrypt(blob, fatal=False)
+        if plain is not None and hashlib.sha256(plain).hexdigest() == meta["sha256"] and len(plain) == meta["bytes"]:
+            used = label
+            print(f"{name}: {label}", flush=True)
+            break
+        blob = plain = None  # stale or damaged copy: try the next source, else download it
     if blob is None:
         blob = download(job, name)
         plain = age_decrypt(blob)
         if hashlib.sha256(plain).hexdigest() != meta["sha256"] or len(plain) != meta["bytes"]:
             die(f"{name}: checksum mismatch")
-        if cache:
-            Path(cache).parent.mkdir(parents=True, exist_ok=True)
-            Path(cache).write_bytes(blob)
         print(f"{name}: fetched ({len(plain) // 1024} KB)", flush=True)
+    if cache and used != "from cache":
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        Path(cache).write_bytes(blob)
     return blob, plain
 
 
@@ -171,35 +184,66 @@ def cmd_fetch(name: str, dest: str, cache: str | None) -> None:
     job = json.loads(job_file().read_text(encoding="utf-8"))
     if name not in job["inputs"]:
         die(f"{name}: not in this job")
-    stage_dir = Path("work")
     if name == "kit":
         # The workflows call fetch kit, world, clip in sequence. Fetch them together here so a slow
         # connection to the bot costs one wait instead of three; stage only ciphertext in work/.
-        names = [n for n in ("kit", "world", "clip") if n in job["inputs"]]
+        # Inputs that prefetch already staged are left for their own fetch call.
+        names = ["kit"] + [n for n in ("world", "clip") if n in job["inputs"] and not staged_file(n).is_file()]
         with ThreadPoolExecutor(max_workers=len(names)) as pool:
-            fetched = list(pool.map(lambda n: checked_input(job, n, cache if n == "kit" else None), names))
-        stage_dir.mkdir(parents=True, exist_ok=True)
+            fetched = list(pool.map(lambda n: checked_input(job, n, cache if n == "kit" else None,
+                                                            staged_file(n) if n == "kit" else None), names))
+        Path("work").mkdir(parents=True, exist_ok=True)
         for n, (blob, plain) in zip(names, fetched):
             if n == "kit":
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 Path(dest).write_bytes(plain)
+                staged_file(n).unlink(missing_ok=True)
             else:
-                (stage_dir / f".prefetch-{n}.age").write_bytes(blob)
+                staged_file(n).write_bytes(blob)
         return
-    staged = stage_dir / f".prefetch-{name}.age"
+    staged = staged_file(name)
     _, plain = checked_input(job, name, staged=staged)
     Path(dest).parent.mkdir(parents=True, exist_ok=True)
     Path(dest).write_bytes(plain)
     staged.unlink(missing_ok=True)
 
 
+def cmd_prefetch(cache: str | None) -> None:
+    """Downloads ciphertext only (no key in this process), concurrently. Never fails the job: fetch covers any gap."""
+    job = json.loads(job_file().read_text(encoding="utf-8"))
+    names = [n for n in ("kit", "world", "clip") if n in job["inputs"]
+             and not (n == "kit" and cache and Path(cache).is_file()) and not staged_file(n).is_file()]
+    Path("work").mkdir(parents=True, exist_ok=True)
+
+    def one(n: str) -> str:
+        try:
+            blob = download(job, n)
+        except SystemExit:
+            return f"{n}: not prefetched (fetch will retry)"
+        except Exception as e:  # noqa: BLE001 (any transport fault: fetch downloads it again)
+            return f"{n}: not prefetched ({type(e).__name__}, fetch will retry)"
+        part = staged_file(n).with_suffix(".part")
+        part.write_bytes(blob)
+        os.replace(part, staged_file(n))  # complete or absent, never half a file
+        return f"{n}: prefetched"
+
+    t0 = time.time()
+    if names:
+        with ThreadPoolExecutor(max_workers=len(names)) as pool:
+            for line in pool.map(one, names):
+                print(line, flush=True)
+    print(f"prefetch: {len(names)} downloads in {time.time() - t0:.0f} s", flush=True)
+
+
 def main(argv: list[str]) -> None:
     if len(argv) >= 2 and argv[0] == "open":
         return cmd_open(argv[1])
+    if argv[:1] == ["prefetch"]:
+        return cmd_prefetch(argv[argv.index("--cache") + 1] if "--cache" in argv else None)
     if len(argv) >= 3 and argv[0] == "fetch":
         cache = argv[argv.index("--cache") + 1] if "--cache" in argv else None
         return cmd_fetch(argv[1], argv[2], cache)
-    die("usage: runner_job.py open <kind> | fetch <name> <dest> [--cache <file>]")
+    die("usage: runner_job.py open <kind> | prefetch [--cache <file>] | fetch <name> <dest> [--cache <file>]")
 
 
 if __name__ == "__main__":

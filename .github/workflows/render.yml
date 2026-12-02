@@ -14,6 +14,9 @@ run-name: render ${{ inputs.job_id }}
 # the bot downloads it, adds it to the #reports post and deletes the run.
 # PRIVACY: public repository. The clip id never reaches this runner; player names exist only inside the encrypted inputs
 # and outputs; the renderer's own output goes to the encrypted log; this log says only stages, sizes and seconds.
+# SPEED (2026-12-02): the payload is opened first (age only), then the encrypted inputs download in the background
+# (download only, no key in that process) while the other tools install; Fetch inputs then waits for it, decrypts and
+# checks every sha256 as before. The tools come from a cache of public packages only (scripts/runner_tools.sh).
 
 on:
   workflow_dispatch:
@@ -38,25 +41,26 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
         run: |
           [[ "$JOB_ID" =~ ^j[0-9a-f]{12}$ ]] || { echo "bad job id"; exit 1; }
+          echo "TOOLS_IMAGE=${ImageOS:-os}-${ImageVersion:-0}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
       # pinned like map / bundle: the runner image's default python3 (3.14) has no Pillow 11.0 wheel
       - uses: actions/setup-python@v5
+        id: py
         with:
           python-version: '3.12'
 
-      - name: Tools
-        run: |
-          sudo apt-get update -q > /dev/null
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends age ffmpeg \
-            libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 xvfb xauth > /dev/null
-          python3 -m pip install -q --disable-pip-version-check numpy==2.1.3 pillow==11.0.0 imageio-ffmpeg==0.5.1 moderngl==5.13.0 glcontext==3.1.0
-          echo "tools ok"
+      # Public packages only (Ubuntu .debs for this runner image + Python wheels), never job data; see scripts/runner_tools.sh.
+      - name: Tool cache
+        id: toolcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/tool-cache
+          key: render-tools-${{ env.TOOLS_IMAGE }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/runner_tools.sh') }}
 
-      - name: OpenGL
-        run: |
-          if python3 scripts/run_render.py probe; then echo "gl: egl"; else echo "gl: no egl device, Xvfb + GLX"; fi
+      - name: age
+        run: bash scripts/runner_tools.sh age
 
       - name: Open payload
         env:
@@ -71,10 +75,41 @@ jobs:
           path: ~/kit-cache/clip-kit.age
           key: clip-kit-${{ env.KIT_SHA }}
 
+      # Download only: the inputs stay age ciphertext in work/ until Fetch inputs. This process has no key and prints
+      # stage words only (to a file that Fetch inputs shows); it keeps running while the next steps install the tools.
+      - name: Start input download
+        run: |
+          mkdir -p work
+          nohup python3 scripts/runner_job.py prefetch --cache ~/kit-cache/clip-kit.age > work/.prefetch.log 2>&1 < /dev/null &
+          echo $! > work/.prefetch.pid
+          echo "input download started"
+
+      - name: Tools
+        run: |
+          bash scripts/runner_tools.sh render
+          echo "tools ok"
+
+      - name: Save tool cache
+        if: steps.toolcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/tool-cache
+          key: ${{ steps.toolcache.outputs.cache-primary-key }}
+
+      - name: OpenGL
+        run: |
+          if python3 scripts/run_render.py probe; then echo "gl: egl"; else echo "gl: no egl device, Xvfb + GLX"; fi
+
       - name: Fetch inputs
         env:
           CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
         run: |
+          # wait for the background download (its own retries end within ~6 min), then decrypt + check as before;
+          # anything it could not get, fetch downloads itself
+          PID=$(cat work/.prefetch.pid 2>/dev/null || true)
+          if [ -n "$PID" ] && ! timeout 420 tail --pid="$PID" -f /dev/null; then kill "$PID" 2>/dev/null || true; echo "prefetch: stopped"; fi
+          cat work/.prefetch.log 2>/dev/null || true
+          rm -f work/.prefetch.pid work/.prefetch.log work/.prefetch-*.part
           mkdir -p work/kit work/world work/clip out/log
           python3 scripts/runner_job.py fetch kit work/kit.tar.gz --cache ~/kit-cache/clip-kit.age
           python3 scripts/runner_job.py fetch world work/world.tar.gz
