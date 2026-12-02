@@ -165,6 +165,12 @@ def fit(ff: str, src: Path, dst: Path, tmp: Path, max_mb: float, w: int, h: int,
     """Encode src into dst under max_mb MiB: the computed bitrate, then 85 % of it up to two more times."""
     secs = duration(ff, src)
     limit = int(max_mb * 1048576)
+    # render_clip.py already makes a faststart H.264 MP4 (and AAC when audio is present).
+    # Keep those bytes when they fit instead of decoding and encoding the entire clip again.
+    if src.stat().st_size <= limit:
+        shutil.copyfile(src, dst)
+        return {"seconds": round(secs, 2), "width": w, "height": h,
+                "kbps": round(src.stat().st_size * 8 / max(1.0, secs) / 1000), "passes": 0}
     kbps = video_kbps(secs, max_mb)
     passes = 0
     for _ in range(3):
