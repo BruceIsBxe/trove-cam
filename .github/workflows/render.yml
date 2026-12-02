@@ -17,6 +17,17 @@ run-name: render ${{ inputs.job_id }}
 # SPEED (2026-12-02): the payload is opened first (age only), then the encrypted inputs download in the background
 # (download only, no key in that process) while the other tools install; Fetch inputs then waits for it, decrypts and
 # checks every sha256 as before. The tools come from a cache of public packages only (scripts/runner_tools.sh).
+# SPLIT (2026-12-02): repository variable RENDER_SHARDS (1-16, default 4) = how many runners render one clip.
+#   1: the single `render` job below, exactly as before.
+#   N > 1: `fetch` (the only job that talks to the bot) gets the inputs once and hands on their CIPHERTEXT (age to this
+#   runner, as the bot sent it) as artifact inputs-<job>; N `shard` jobs start at once, install their tools meanwhile,
+#   then each renders its own frame range (scripts/run_render.py --shard: render_clip.py runs over the whole clip so
+#   every frame comes out exactly as in one run, only the frames before its range skip OpenGL) into a lossless file, age
+#   to this runner, artifact part-<job>-<i>; `join` (also started at once) puts the frames through render_clip.py's own
+#   x264 command and audio mux and the same fit() (<= 9 MiB), and uploads result-<job> + log-<job> exactly as before.
+#   A clip uses fewer shards when it is short (at least 7.5 s each). Artifacts in a run: N + 3 <= 19 (the bot lists 20).
+#   Shards and join wait for artifacts with scripts/run_artifacts.py (GITHUB_TOKEN, actions: read) and fail at once when
+#   the job that should make one has ended without it. Every job's renderer output reaches the join's encrypted log.
 
 on:
   workflow_dispatch:
@@ -30,9 +41,16 @@ on:
 
 permissions:
   contents: read
+  actions: read  # the split jobs list and download this run's own artifacts
+
+env:
+  # RENDER_SHARDS normalized (1-16, anything else = 4); the shard matrix below uses the same table
+  SHARDS: ${{ fromJSON('{"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"10":10,"11":11,"12":12,"13":13,"14":14,"15":15,"16":16}')[vars.RENDER_SHARDS || '4'] || 4 }}
 
 jobs:
   render:
+    # RENDER_SHARDS = 1: the single job (unchanged)
+    if: ${{ (vars.RENDER_SHARDS || '4') == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 28
     steps:
@@ -156,6 +174,374 @@ jobs:
           if [ -s out/result/clip.mp4 ]; then tar -C out/result -czf - . | age -r "$R1" -r "$R2" -o enc/result.tar.gz.age; fi
           tar -C out/log -czf - . | age -r "$R1" -r "$R2" -o enc/log.tar.gz.age
           rm -rf out work "$RUNNER_TEMP/trove-job.json" "$RUNNER_TEMP/mojang"
+          ls -l enc | awk 'NR>1{print $5, $9}'
+
+      - name: Upload encrypted video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ inputs.job_id }}
+          path: enc/result.tar.gz.age
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload encrypted log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ inputs.job_id }}
+          path: enc/log.tar.gz.age
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 0
+
+  # ---- RENDER_SHARDS > 1 ----
+  fetch:
+    name: fetch
+    if: ${{ (vars.RENDER_SHARDS || '4') != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check inputs
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          [[ "$JOB_ID" =~ ^j[0-9a-f]{12}$ ]] || { echo "bad job id"; exit 1; }
+          echo "TOOLS_IMAGE=${ImageOS:-os}-${ImageVersion:-0}" >> "$GITHUB_ENV"
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cores"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        id: py
+        with:
+          python-version: '3.12'
+
+      - name: Tool cache
+        id: toolcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/tool-cache
+          key: render-tools-${{ env.TOOLS_IMAGE }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/runner_tools.sh') }}
+
+      - name: age
+        run: bash scripts/runner_tools.sh age
+
+      - name: Open payload
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: python3 scripts/runner_job.py open render
+
+      # The cache holds only the kit's age ciphertext (to this runner's key), keyed by the kit's plaintext sha256.
+      - name: Kit cache
+        uses: actions/cache@v4
+        with:
+          path: ~/kit-cache/clip-kit.age
+          key: clip-kit-${{ env.KIT_SHA }}
+
+      # every input once from the bot (each read counts: 3 per input), each decrypted and checked; only the ciphertext
+      # is kept for the other jobs
+      - name: Fetch inputs
+        env:
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: |
+          set -o pipefail
+          python3 scripts/runner_job.py stage stage --cache ~/kit-cache/clip-kit.age 2>&1 | tee "$RUNNER_TEMP/fetch.out"
+          ls -l stage | awk 'NR>1{print $5, $9}'
+
+      - name: Hand on
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/trove-job.json"
+          mkdir -p stage
+          if [ ! -s stage/kit.age ] || [ ! -s stage/world.age ] || [ ! -s stage/clip.age ]; then
+            rm -f stage/*.age
+            { echo "fetch failed: $(tail -n 2 "$RUNNER_TEMP/fetch.out" 2>/dev/null | tr '\n' ' ')"; } | age -r "$(cat .github/cam-runner-recipient.txt)" -o stage/failure.txt.age
+            echo "inputs: failure note only"
+          fi
+
+      - name: Upload inputs (ciphertext)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inputs-${{ inputs.job_id }}
+          path: stage/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  shard:
+    name: shard ${{ matrix.shard }}
+    if: ${{ (vars.RENDER_SHARDS || '4') != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJSON('{"1":[0],"2":[0,1],"3":[0,1,2],"4":[0,1,2,3],"5":[0,1,2,3,4],"6":[0,1,2,3,4,5],"7":[0,1,2,3,4,5,6],"8":[0,1,2,3,4,5,6,7],"9":[0,1,2,3,4,5,6,7,8],"10":[0,1,2,3,4,5,6,7,8,9],"11":[0,1,2,3,4,5,6,7,8,9,10],"12":[0,1,2,3,4,5,6,7,8,9,10,11],"13":[0,1,2,3,4,5,6,7,8,9,10,11,12],"14":[0,1,2,3,4,5,6,7,8,9,10,11,12,13],"15":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"16":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}')[vars.RENDER_SHARDS || '4'] || fromJSON('[0,1,2,3]') }}
+    env:
+      MINECRAFT_DIR: ${{ github.workspace }}/../mojang
+      RENDER_SET: ${{ vars.RENDER_SET || 'fps=30 msaa=4 shadow=1024' }}
+    steps:
+      - name: Check inputs
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          [[ "$JOB_ID" =~ ^j[0-9a-f]{12}$ ]] || { echo "bad job id"; exit 1; }
+          echo "TOOLS_IMAGE=${ImageOS:-os}-${ImageVersion:-0}" >> "$GITHUB_ENV"
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cores"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        id: py
+        with:
+          python-version: '3.12'
+
+      - name: Tool cache
+        id: toolcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/tool-cache
+          key: render-tools-${{ env.TOOLS_IMAGE }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/runner_tools.sh') }}
+
+      - name: age
+        run: bash scripts/runner_tools.sh age
+
+      - name: Open payload
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: python3 scripts/runner_job.py open render --inputs-only
+
+      # Mojang's public asset index + client jar (scripts/run_export.py), while the tools install
+      - name: Start Mojang download
+        run: |
+          mkdir -p work
+          nohup python3 scripts/run_render.py mojang > work/.mojang.log 2>&1 < /dev/null &
+          echo $! > work/.mojang.pid
+
+      - name: Tools
+        run: |
+          bash scripts/runner_tools.sh render
+          echo "tools ok"
+
+      - name: Save tool cache
+        if: matrix.shard == 0 && steps.toolcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/tool-cache
+          key: ${{ steps.toolcache.outputs.cache-primary-key }}
+
+      - name: OpenGL
+        run: |
+          if python3 scripts/run_render.py probe; then echo "gl: egl"; else echo "gl: no egl device, Xvfb + GLX"; fi
+
+      - name: Inputs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: |
+          python3 scripts/run_artifacts.py wait work/in --producer "fetch=inputs-$JOB_ID" --timeout 720
+          if [ -f work/in/inputs-$JOB_ID/failure.txt.age ]; then echo "the fetch job failed"; exit 1; fi
+          mkdir -p work/kit work/world work/clip out/log
+          for n in kit world clip; do python3 scripts/runner_job.py unstage work/in/inputs-$JOB_ID $n work/$n.tar.gz; done
+          rm -rf work/in
+          tar -xzf work/kit.tar.gz -C work/kit --no-same-owner
+          tar -xzf work/world.tar.gz -C work/world --no-same-owner
+          tar -xzf work/clip.tar.gz -C work/clip --no-same-owner
+          rm -f work/*.tar.gz
+          [ -d work/world/db ] && [ -f work/clip/clip.json.gz ] || { echo "inputs incomplete"; exit 1; }
+          [ -f work/kit/tools/cliprender/render_clip.py ] || { echo "the clip kit has no render_clip.py (rebuild it)" | tee out/log/failure.txt; exit 1; }
+          echo "inputs ok"
+
+      - name: Render shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          PID=$(cat work/.mojang.pid 2>/dev/null || true)
+          if [ -n "$PID" ] && ! timeout 240 tail --pid="$PID" -f /dev/null; then kill "$PID" 2>/dev/null || true; fi
+          cat work/.mojang.log 2>/dev/null || true
+          RUN=()
+          [ "${CLIPRENDER_GL_BACKEND:-}" = egl ] || RUN=(xvfb-run -a -s "-screen 0 1280x720x24")
+          SETS=(); for s in $RENDER_SET; do SETS+=(--set "$s"); done
+          set -o pipefail
+          # the full output (names, coordinates) goes to the encrypted log; only frame counters and seconds are shown here.
+          # A shard that fails within 2 minutes is run once more (a slow machine or a hiccup, not a long render).
+          for attempt in 1 2; do
+            T0=$(date +%s)
+            rm -rf out/part work/tmp
+            if "${RUN[@]}" python3 -u scripts/run_render.py work/kit --clip work/clip/clip.json.gz --skins work/clip/skins \
+                --world-db work/world/db --cache work/cache --out out/part --tmp work/tmp --opts work/clip/render.json "${SETS[@]}" \
+                --shard "$SHARD" --shards "$SHARDS" 2>&1 \
+                | tee -a out/log/render.log | { grep --line-buffered -oE '^(\[cliprender\] (frame [0-9]+/[0-9]+ \([0-9]+s\)|meshed [0-9]+ sections \([0-9.]+s\))|render: shard [0-9/]+, frames [0-9.]+ of [0-9.]+|render: shard done [0-9]+ frames in [0-9]+s|render: shard [0-9]+ idle.*)' || true; }; then
+              cp work/tmp/render.coverage.json out/log/ 2>/dev/null || true
+              echo "shard ok in $(( $(date +%s) - T0 )) s"
+              exit 0
+            fi
+            if [ "$attempt" = 1 ] && [ $(( $(date +%s) - T0 )) -lt 120 ]; then echo "shard failed fast, once more"; continue; fi
+            echo "shard $SHARD: render failed" | tee out/log/failure.txt
+            tail -n 3 out/log/render.log >> out/log/failure.txt
+            exit 1
+          done
+
+      - name: Encrypt shard
+        if: always()
+        run: |
+          mkdir -p enc out/log
+          rm -f "$RUNNER_TEMP/trove-job.json"
+          # an idle shard (short clip) hands on nothing; a failed one hands on its log
+          if [ -f out/part/shard.json ] || [ -s out/log/failure.txt ] || [ "${{ job.status }}" != success ]; then
+            [ -f out/part/shard.json ] || rm -rf out/part
+            mkdir -p out/part
+            tar -C out -cf - part log | age -r "$(cat .github/cam-runner-recipient.txt)" -o enc/part.tar.age
+          fi
+          rm -rf out work "$MINECRAFT_DIR"
+          ls -l enc | awk 'NR>1{print $5, $9}'
+
+      - name: Upload shard (ciphertext)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ inputs.job_id }}-${{ matrix.shard }}
+          path: enc/part.tar.age
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 0
+
+  join:
+    name: join
+    if: ${{ (vars.RENDER_SHARDS || '4') != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    env:
+      RENDER_SET: ${{ vars.RENDER_SET || 'fps=30 msaa=4 shadow=1024' }}
+    steps:
+      - name: Check inputs
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          [[ "$JOB_ID" =~ ^j[0-9a-f]{12}$ ]] || { echo "bad job id"; exit 1; }
+          echo "TOOLS_IMAGE=${ImageOS:-os}-${ImageVersion:-0}" >> "$GITHUB_ENV"
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cores"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        id: py
+        with:
+          python-version: '3.12'
+
+      - name: Tool cache
+        id: toolcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/tool-cache
+          key: render-tools-${{ env.TOOLS_IMAGE }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/runner_tools.sh') }}
+
+      - name: age
+        run: bash scripts/runner_tools.sh age
+
+      - name: Open payload
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: python3 scripts/runner_job.py open render --inputs-only
+
+      - name: Tools
+        run: |
+          bash scripts/runner_tools.sh render
+          echo "tools ok"
+
+      - name: Inputs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: |
+          mkdir -p work/clip out/log
+          if ! python3 scripts/run_artifacts.py wait work/in --producer "fetch=inputs-$JOB_ID" --timeout 720; then
+            echo "fetch: no inputs" > out/log/failure.txt; exit 1
+          fi
+          if [ -f work/in/inputs-$JOB_ID/failure.txt.age ]; then
+            python3 -c "import sys; sys.path.insert(0, 'scripts'); import runner_job; sys.stdout.buffer.write(runner_job.age_decrypt(open(sys.argv[1], 'rb').read()))" \
+              work/in/inputs-$JOB_ID/failure.txt.age > out/log/failure.txt 2>/dev/null || echo "fetch failed" > out/log/failure.txt
+            echo "the fetch job failed"; exit 1
+          fi
+          python3 scripts/runner_job.py unstage work/in/inputs-$JOB_ID clip work/clip.tar.gz
+          rm -rf work/in
+          tar -xzf work/clip.tar.gz -C work/clip --no-same-owner
+          rm -f work/clip.tar.gz
+          echo "inputs ok"
+
+      - name: Join
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CAM_RUNNER_AGE_IDENTITY: ${{ secrets.CAM_RUNNER_AGE_IDENTITY }}
+        run: |
+          T0=$(date +%s)
+          SETS=(); for s in $RENDER_SET; do SETS+=(--set "$s"); done
+          K=$(python3 scripts/run_render.py plan --clip work/clip/clip.json.gz --opts work/clip/render.json "${SETS[@]}" --shards "$SHARDS")
+          echo "shards: $K of $SHARDS"
+          WANT=(); for i in $(seq 0 $((K - 1))); do WANT+=(--producer "shard $i=part-$JOB_ID-$i"); done
+          ok=1
+          python3 scripts/run_artifacts.py wait work/parts-enc "${WANT[@]}" --timeout 1320 || ok=0
+          # every shard's log goes into the encrypted log, whatever happened
+          python3 - "$K" <<'PY' || ok=0
+          import os, subprocess, sys, tarfile, io
+          sys.path.insert(0, "scripts")
+          import runner_job
+          job, k, bad = os.environ["JOB_ID"], int(sys.argv[1]), []
+          for i in range(k):
+              f = f"work/parts-enc/part-{job}-{i}/part.tar.age"
+              if not os.path.isfile(f):
+                  bad.append(f"shard {i}: no part")
+                  continue
+              plain = runner_job.age_decrypt(open(f, "rb").read())
+              os.makedirs(f"work/parts/{i}", exist_ok=True)
+              with tarfile.open(fileobj=io.BytesIO(plain)) as t:
+                  t.extractall(f"work/parts/{i}", filter="data")
+              os.remove(f)
+              os.makedirs(f"out/log/shard-{i}", exist_ok=True)
+              for n in os.listdir(f"work/parts/{i}/log"):
+                  os.replace(f"work/parts/{i}/log/{n}", f"out/log/shard-{i}/{n}")
+              if os.path.isfile(f"out/log/shard-{i}/failure.txt") or not os.path.isfile(f"work/parts/{i}/part/shard.json"):
+                  bad.append(f"shard {i} failed")
+          if bad:
+              print("; ".join(bad))
+              sys.exit(1)
+          PY
+          if [ "$ok" != 1 ]; then
+            { echo "a shard failed"; cat out/log/shard-*/failure.txt 2>/dev/null | head -n 4; } > out/log/failure.txt
+            echo "join: a shard failed"; exit 1
+          fi
+          for i in $(seq 0 $((K - 1))); do mv work/parts/$i/part work/parts/$i.d && rm -rf work/parts/$i && mv work/parts/$i.d work/parts/$i; done
+          mkdir -p out/result
+          set -o pipefail
+          if python3 -u scripts/run_render.py join --clip work/clip/clip.json.gz --opts work/clip/render.json "${SETS[@]}" \
+              --shards "$SHARDS" --parts work/parts --out out/result --tmp work/tmp ${TROVE_JOIN_MD5:+--md5 out/log/frames.md5} 2>&1 \
+              | tee out/log/join.log | { grep --line-buffered -oE '^join: (shard [0-9]+ frames [0-9.]+ render [0-9.]+ s|[0-9]+ frames re-encoded.*)' || true; } \
+              && [ -s out/result/clip.mp4 ] && [ -f out/result/meta.json ]; then
+            python3 -c "import json,sys; m=json.load(open('out/result/meta.json')); print('render ok:', ', '.join(f'{k} {m[k]}' for k in ('bytes','seconds','width','height','view','fps','msaa','shadow','passes','render_s','encode_s','gl') if k in m))"
+            echo "join $(( $(date +%s) - T0 )) s"
+          else
+            echo "join failed" | tee out/log/failure.txt
+            tail -n 3 out/log/join.log >> out/log/failure.txt
+            exit 1
+          fi
+
+      - name: Encrypt and remove plaintext
+        if: always()
+        run: |
+          mkdir -p out/log enc
+          R1=$(cat .github/bot-recipient.txt); R2=$(cat .github/clip-recipient.txt)
+          if [ -s out/result/clip.mp4 ]; then tar -C out/result -czf - . | age -r "$R1" -r "$R2" -o enc/result.tar.gz.age; fi
+          tar -C out/log -czf - . | age -r "$R1" -r "$R2" -o enc/log.tar.gz.age
+          rm -rf out work "$RUNNER_TEMP/trove-job.json"
           ls -l enc | awk 'NR>1{print $5, $9}'
 
       - name: Upload encrypted video

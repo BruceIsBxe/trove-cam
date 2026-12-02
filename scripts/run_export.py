@@ -47,12 +47,19 @@ def prepare(mc: Path) -> None:
     v = next(x for x in man["versions"] if x["id"] == rel)
     ver = json.loads(get(v["url"], v.get("sha1")))
     idx = ver["assetIndex"]
-    (mc / "assets/indexes").mkdir(parents=True, exist_ok=True)
-    (mc / "assets/indexes" / f"{idx['id']}.json").write_bytes(get(idx["url"], idx.get("sha1")))
     jar = ver["downloads"]["client"]
-    (mc / "versions" / rel).mkdir(parents=True, exist_ok=True)
-    (mc / "versions" / rel / f"{rel}.jar").write_bytes(get(jar["url"], jar.get("sha1"), timeout=180))
+    # jar first, index last, each written whole (temp file + rename): the check above never sees half a download, so
+    # render.yml can run this in the background while the tools install (run_render.py mojang)
+    write_atomic(mc / "versions" / rel / f"{rel}.jar", get(jar["url"], jar.get("sha1"), timeout=180))
+    write_atomic(mc / "assets/indexes" / f"{idx['id']}.json", get(idx["url"], idx.get("sha1")))
     print(f"mojang assets: release index ready", flush=True)
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".{path.name}.{os.getpid()}.part")
+    part.write_bytes(data)
+    os.replace(part, path)
 
 
 def lazy_objects(mclocal, mc: Path) -> None:

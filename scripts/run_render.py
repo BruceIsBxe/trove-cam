@@ -13,6 +13,21 @@ the renderer itself. Nothing fetched here is cached by Actions or leaves the run
       <out>/clip.mp4  the video (<= max-mb MiB)
       <out>/meta.json {bytes, seconds, width, height, view, render_s, encode_s, passes, gl}  (no names, no ids)
 
+Split render (render.yml with RENDER_SHARDS > 1, 2026-12-02): N runners render one clip, each its own frame range.
+  run_render.py <same args> --shard <i> --shards <N>
+      <out>/frames.mkv   this shard's frames, lossless (x264 RGB, qp 0), <out>/shard.json its range, the md5 of every
+                         frame as drawn and render_clip.py's encoder commands,
+      <out>/audio.wav    (last shard only) the whole clip's sound. Nothing at all when the clip needs fewer shards.
+      render_clip.py's main() runs UNCHANGED over the whole clip in every shard: every frame before the shard's range
+      still advances the CPU state in order (player animation controllers, particles and their random numbers, world
+      changes, the camera solved for the whole clip), only its OpenGL drawing and read-back are skipped; the frame just
+      before the range is drawn too (GL state); the frames of the range go to the lossless file instead of x264.
+  run_render.py join --clip .. --opts .. --set .. --shards <N> --parts <dir with 0/ 1/ ..> --out <dir> --tmp <dir>
+      the shards' frames in order through render_clip.py's own x264 command (recorded by the shards), its own audio
+      mux, then the same fit() -> <out>/clip.mp4 + meta.json, exactly the keys of a single render.
+  run_render.py plan --clip .. --opts .. --set .. --shards <N>      prints how many shards this clip uses
+  run_render.py mojang                   Mojang's asset index + client jar into $MINECRAFT_DIR (run in the background)
+
 render.json (optional, inside the encrypted clip input, written by the bot):
   {"view": "auto" | "split" | "server" | "player", "viewOf": <player name or null>, "maxMb": 9.0,
    "size": "1280x720", "fps": 30, "msaa": 4, "shadow": 1024, "start": <seconds>, "end": <seconds>}
@@ -26,6 +41,7 @@ Env: MINECRAFT_DIR (required for a render).
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -204,6 +220,207 @@ def source_video_kbps(clip: Path, start: float | None, end: float | None, max_mb
     return max(MIN_VKBPS, int(video_kbps(seconds, max_mb) * 0.9))
 
 
+def read_opts(clip: str, opts: str | None, sets: list[str], max_mb: float | None) -> tuple[list[str], dict]:
+    """The clip's player names and the options used (render.json + the workflow's --set), as render() uses them."""
+    names = clip_names(Path(clip))
+    raw = {}
+    if opts and Path(opts).is_file():
+        try:
+            raw = json.loads(Path(opts).read_text(encoding="utf-8"))
+        except ValueError:
+            raw = {}
+    o = clean_opts({**(raw if isinstance(raw, dict) else {}), **effective_sets(sets)}, names)
+    if max_mb:
+        o["maxMb"] = min(24.0, max(1.0, max_mb))
+    return names, o
+
+
+# ---- split render ----
+MAX_SHARDS = 16  # render.yml: inputs + one part per shard + result + log stay under the 20 artifacts the bot lists
+MIN_SHARD_S = 7.5  # shorter shards spend more of their time setting the scene up than rendering
+# A shard runs every frame before its range without OpenGL (poses, overlay, particles): that costs about this much of a
+# drawn frame, so later shards get slightly fewer frames.
+WARM_COST = 0.1
+
+
+def clip_frames(clip: Path, o: dict) -> tuple[int, int]:
+    """(first, end) output frame numbers exactly as render_clip.py computes them from --fps / --start / --end
+    (range(start_f, n_frames)). Pure apart from reading the clip."""
+    doc = json.loads(gzip.decompress(Path(clip).read_bytes()).decode("utf-8"))
+    fps = float(str(o["fps"]))
+    start = float(str(o["start"])) if o["start"] is not None else 0.0
+    end_s = float(str(o["end"])) if o["end"] else int(doc["length"]) / 20.0
+    return int(start * fps), int(end_s * fps)
+
+
+def shard_count(frames: int, fps: float, n: int) -> int:
+    """How many of the n runners a clip of `frames` frames uses (at least MIN_SHARD_S seconds each). Pure."""
+    return max(1, min(int(n), MAX_SHARDS, int(frames // (MIN_SHARD_S * float(fps)))))
+
+
+def shard_ranges(first: int, end: int, n: int, fps: float, warm: float = WARM_COST) -> list[tuple[int, int]]:
+    """Contiguous [a, b) frame ranges covering first..end, sized so that every shard costs about the same: shard i
+    renders n_i frames and warms up through the s_i frames before them, s_i * warm + n_i = C. Pure."""
+    frames = end - first
+    k = shard_count(frames, fps, n) if frames > 0 else 1
+    if k == 1:
+        return [(first, end)]
+    q = 1.0 - warm
+    c = frames * warm / (1.0 - q ** k) if warm > 0 else frames / k
+    bounds, s_ = [first], 0.0
+    for _ in range(1, k):
+        s_ = s_ * q + c
+        bounds.append(max(bounds[-1] + 1, first + int(round(s_))))
+    bounds.append(end)
+    if any(b <= a for a, b in zip(bounds, bounds[1:])):
+        return [(first, end)]
+    return list(zip(bounds, bounds[1:]))
+
+
+class ShardDone(Exception):
+    """This shard's last frame is written: leave render_clip.py's frame loop (the frames after it are other shards')."""
+
+
+class Shard:
+    """Runs render_clip.py's main() over the whole clip, but draws (OpenGL + read-back) only the frames
+    [first - 1, last) and keeps [first, last) in a lossless file; render_clip.py's x264 / audio-mux commands are recorded
+    for the join instead of run. Frame numbers count render_clip.py's writes to its encoder pipe."""
+
+    def __init__(self, index: int, ranges: list, clip_first: int, part: Path, ff: str, fps: float):
+        self.index, self.ranges = index, ranges
+        self.first, self.last = ranges[index]
+        self.final = index == len(ranges) - 1
+        self.k = clip_first
+        self.part, self.ff, self.fps = part, ff, fps
+        self.enc = None
+        self.frame_bytes = None
+        self.written = 0
+        self.encoder = None
+        self.mux = None
+        self.md5 = []
+
+    def draws(self) -> bool:
+        return self.first - 1 <= self.k < self.last
+
+    def install(self, mod, renderer, overlay) -> None:
+        import numpy as np
+        shard = self
+        r_render, r_finish, o_draw = renderer.Renderer.render, renderer.Renderer.finish, overlay.Overlay.draw
+        # render_clip.py caches the overlay per tick (int(t)); ticks before the one of frame first - 1 never come back
+        key_floor = int((self.first - 1) * 20.0 / self.fps)
+
+        def render(self_, *a, **kw):
+            return r_render(self_, *a, **kw) if shard.draws() else None
+
+        def finish(self_, *a, **kw):
+            return r_finish(self_, *a, **kw) if shard.draws() else None
+
+        def draw(self_, t, *a, **kw):
+            if int(t) < key_floor:  # an overlay nobody sees (its tick is over before this shard draws)
+                return np.zeros((self_.H, self_.W, 4), dtype=np.uint8)
+            return o_draw(self_, t, *a, **kw)
+
+        renderer.Renderer.render, renderer.Renderer.finish, overlay.Overlay.draw = render, finish, draw
+        mod.subprocess = _ShardSubprocess(self)
+
+    def open_encoder(self, cmd: list) -> "_ShardPipe":
+        size = cmd[cmd.index("-s") + 1]
+        w, h = (int(v) for v in size.split("x"))
+        self.frame_bytes = w * h * 3
+        self.encoder = ["{ffmpeg}", *cmd[1:-1], "{video}"]
+        self.part.mkdir(parents=True, exist_ok=True)
+        self.enc = subprocess.Popen([self.ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                     "-s", size, "-r", cmd[cmd.index("-r") + 1], "-i", "-", "-c:v", "libx264rgb", "-qp", "0",
+                                     "-preset", "superfast", str(self.part / "frames.mkv")],
+                                    stdin=subprocess.PIPE)
+        return _ShardPipe(self)
+
+    def frame(self, data) -> None:
+        fi, self.k = self.k, self.k + 1
+        if self.first <= fi < self.last:
+            if data is None or len(data) != self.frame_bytes:
+                raise SystemExit(f"render: shard {self.index}: frame {fi} was not drawn")
+            self.enc.stdin.write(data)
+            self.md5.append(hashlib.md5(data).hexdigest())  # noqa: S324 (frame comparison only)
+            self.written += 1
+            if fi == self.last - 1 and not self.final:
+                raise ShardDone()
+
+    def take_audio(self, cmd: list) -> None:
+        ins = [cmd[i + 1] for i, x in enumerate(cmd[:-1]) if x == "-i"]
+        if len(ins) != 2:
+            raise SystemExit("render: unexpected audio mux command")
+        shutil.copyfile(ins[1], self.part / "audio.wav")
+        self.mux = ["{ffmpeg}", *("{video}" if x == ins[0] else "{audio}" if x == ins[1] else x for x in cmd[1:-1]), "{out}"]
+
+    def close(self) -> None:
+        if self.enc is None:
+            raise SystemExit(f"render: shard {self.index}: the renderer never opened its video")
+        self.enc.stdin.close()
+        if self.enc.wait() != 0:
+            raise SystemExit(f"render: shard {self.index}: the lossless encode failed")
+        want_k = self.ranges[-1][1] if self.final else self.last
+        if self.written != self.last - self.first or self.k != want_k:
+            raise SystemExit(f"render: shard {self.index}: wrote {self.written} frames (stopped at {self.k}), "
+                             f"planned {self.first}..{self.last} of ..{self.ranges[-1][1]}")
+        if self.final and self.mux is None:
+            raise SystemExit(f"render: shard {self.index}: no audio")
+
+
+class _ShardPipe:
+    """Stands in for render_clip.py's ffmpeg encoder process (Popen with stdin=PIPE)."""
+
+    def __init__(self, shard: Shard):
+        self.shard = shard
+        self.stdin = self
+        self.returncode = None
+
+    def write(self, data):
+        self.shard.frame(data)
+
+    def close(self):
+        pass
+
+    def wait(self, *a, **kw):
+        self.returncode = 0
+        return 0
+
+    def poll(self):
+        return self.returncode
+
+
+class _ShardSubprocess:
+    """render_clip.py's `subprocess` while it runs as a shard: its frame pipe and its audio mux are taken over."""
+
+    def __init__(self, shard: Shard):
+        self._shard = shard
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    def Popen(self, cmd, *a, **kw):  # noqa: N802 (the subprocess API)
+        if isinstance(cmd, list) and "rawvideo" in cmd and "-" in cmd:
+            return self._shard.open_encoder(cmd)
+        return subprocess.Popen(cmd, *a, **kw)
+
+    def run(self, cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd.count("-i") == 2 and "copy" in cmd:
+            self._shard.take_audio(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.run(cmd, *a, **kw)
+
+
+def cpu_name() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()[:60]
+    except OSError:
+        pass
+    import platform
+    return (platform.processor() or "?")[:60]
+
+
 def render(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser()
@@ -217,24 +434,23 @@ def render(argv: list[str]) -> int:
     ap.add_argument("--opts", default=None)
     ap.add_argument("--max-mb", type=float, default=None)
     ap.add_argument("--set", action="append", default=[], help="key=value over render.json (fps, msaa, shadow, size, end, view)")
+    ap.add_argument("--shard", type=int, default=None, help="split render: this runner's shard (0..)")
+    ap.add_argument("--shards", type=int, default=None, help="split render: runners in all (render.yml RENDER_SHARDS)")
     a = ap.parse_args(argv)
     import run_export  # the same Mojang asset path as the bundle job
     run_export.numpy_json()
     kit = Path(a.kit).resolve()
     out, tmp = Path(a.out), Path(a.tmp)
+    names, o = read_opts(a.clip, a.opts, a.set, a.max_mb)
+    ranges = shard = None
+    if a.shard is not None or a.shards is not None:
+        clip_first, clip_end = clip_frames(Path(a.clip), o)
+        ranges = shard_ranges(clip_first, clip_end, a.shards or 1, o["fps"])
+        if not 0 <= (a.shard or 0) < len(ranges):
+            print(f"render: shard {a.shard} idle (this clip uses {len(ranges)} of {a.shards})", flush=True)
+            return 0
     out.mkdir(parents=True, exist_ok=True)
     tmp.mkdir(parents=True, exist_ok=True)
-    names = clip_names(Path(a.clip))
-    raw = {}
-    if a.opts and Path(a.opts).is_file():
-        try:
-            raw = json.loads(Path(a.opts).read_text(encoding="utf-8"))
-        except ValueError:
-            raw = {}
-    settings = effective_sets(a.set)
-    o = clean_opts({**(raw if isinstance(raw, dict) else {}), **settings}, names)
-    if a.max_mb:
-        o["maxMb"] = min(24.0, max(1.0, a.max_mb))
     print(f"render: {len(names)} players, view {o['view']}{' of ' + o['viewOf'] if o['viewOf'] else ''}, {o['size']} @ {o['fps']}, "
           f"msaa {o['msaa']}, shadow {o['shadow']}{', start ' + str(o['start']) + ' s' if o['start'] is not None else ''}"
           f"{', end ' + str(o['end']) + ' s' if o['end'] else ''}", flush=True)
@@ -270,9 +486,26 @@ def render(argv: list[str]) -> int:
     if o["end"]:
         args += ["--end", str(o["end"])]
     sys.argv = ["render_clip.py", *args]
+    if ranges is not None:
+        import imageio_ffmpeg
+        from cliprender import overlay  # noqa: E402 (from the kit)
+        shard = Shard(a.shard or 0, ranges, clip_first, out, imageio_ffmpeg.get_ffmpeg_exe(), float(str(o["fps"])))
+        shard.install(mod, renderer, overlay)
+        print(f"render: shard {shard.index + 1}/{len(ranges)}, frames {shard.first}..{shard.last} of {clip_first}..{clip_end}", flush=True)
     t0 = time.time()
-    mod.main()
+    try:
+        mod.main()
+    except ShardDone:
+        pass
     render_s = time.time() - t0
+    if shard is not None:
+        shard.close()
+        info = {"shard": shard.index, "shards": len(ranges), "first": shard.first, "last": shard.last, "frames": shard.written,
+                "clip_first": clip_first, "clip_end": clip_end, "size": o["size"], "fps": o["fps"], "encoder": shard.encoder,
+                "mux": shard.mux, "render_s": round(render_s, 1), "gl": gl_name(), "cpu": cpu_name(), "md5": shard.md5}
+        (out / "shard.json").write_text(json.dumps(info) + "\n", encoding="utf-8")
+        print(f"render: shard done {shard.written} frames in {render_s:.0f}s ({info['cpu']})", flush=True)
+        return 0
     if not raw_mp4.is_file() or raw_mp4.stat().st_size < 1024:
         raise SystemExit("render: no video came out")
     ff = ffmpeg_exe()
@@ -299,9 +532,119 @@ def gl_name() -> str:
         return "?"
 
 
+def fill(template: list, **paths) -> list[str]:
+    """A recorded command with {ffmpeg} / {video} / {audio} / {out} filled in. Pure."""
+    return [str(paths[x[1:-1]]) if isinstance(x, str) and x.startswith("{") and x.endswith("}") and x[1:-1] in paths else str(x)
+            for x in template]
+
+
+def join(argv: list[str]) -> int:
+    """The shards' frames -> render_clip.py's own x264 command and audio mux -> fit() -> clip.mp4 + meta.json."""
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--clip", required=True)
+    ap.add_argument("--opts", default=None)
+    ap.add_argument("--max-mb", type=float, default=None)
+    ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--shards", type=int, required=True)
+    ap.add_argument("--parts", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--tmp", required=True)
+    ap.add_argument("--md5", default=None, help="also write each joined frame's md5 there (selftests)")
+    a = ap.parse_args(argv)
+    _names, o = read_opts(a.clip, a.opts, a.set, a.max_mb)
+    clip_first, clip_end = clip_frames(Path(a.clip), o)
+    ranges = shard_ranges(clip_first, clip_end, a.shards, o["fps"])
+    out, tmp = Path(a.out), Path(a.tmp)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for i, (fa, fb) in enumerate(ranges):
+        d = Path(a.parts) / str(i)
+        if not (d / "shard.json").is_file() or not (d / "frames.mkv").is_file():
+            raise SystemExit(f"join: shard {i} brought no frames")
+        m = json.loads((d / "shard.json").read_text(encoding="utf-8"))
+        if (m.get("first"), m.get("last"), m.get("frames"), m.get("shards")) != (fa, fb, fb - fa, len(ranges)):
+            raise SystemExit(f"join: shard {i} has frames {m.get('first')}..{m.get('last')}, the plan says {fa}..{fb}")
+        parts.append((d, m))
+    encoder = parts[0][1]["encoder"]
+    if not isinstance(encoder, list) or any(m["encoder"] != encoder for _d, m in parts):
+        raise SystemExit("join: the shards' encoder commands differ")
+    final_dir, final = parts[-1]
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()  # the encoder render_clip.py itself runs
+    w, h = (int(v) for v in o["size"].split("x"))
+    frame_bytes = w * h * 3
+    video, raw_mp4 = tmp / "video.mp4", tmp / "render.mp4"
+    t0 = time.time()
+    enc = subprocess.Popen(fill(encoder, ffmpeg=ff, video=video), stdin=subprocess.PIPE)
+    digests = []
+    for d, m in parts:
+        dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(d / "frames.mkv"), "-f", "rawvideo",
+                                "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+        n = 0
+        while True:
+            buf = dec.stdout.read(frame_bytes)
+            if not buf:
+                break
+            if len(buf) != frame_bytes:
+                raise SystemExit(f"join: shard {m['shard']}: a partial frame")
+            enc.stdin.write(buf)
+            if a.md5:  # selftests: every decoded frame is the frame the shard drew
+                digests.append(hashlib.md5(buf).hexdigest())  # noqa: S324 (frame comparison only)
+                if m.get("md5") and (n >= len(m["md5"]) or m["md5"][n] != digests[-1]):
+                    raise SystemExit(f"join: shard {m['shard']}: frame {n} is not the frame it drew")
+            n += 1
+        if dec.wait() != 0 or n != m["frames"]:
+            raise SystemExit(f"join: shard {m['shard']}: decoded {n} of {m['frames']} frames")
+    enc.stdin.close()
+    if enc.wait() != 0:
+        raise SystemExit("join: the encode failed")
+    if final.get("mux"):
+        subprocess.run(fill(final["mux"], ffmpeg=ff, video=video, audio=final_dir / "audio.wav", out=raw_mp4), check=True)
+    else:
+        shutil.move(str(video), raw_mp4)
+    join_s = time.time() - t0
+    if a.md5:
+        Path(a.md5).write_text("".join(f"{x}\n" for x in digests), encoding="utf-8")
+    if not raw_mp4.is_file() or raw_mp4.stat().st_size < 1024:
+        raise SystemExit("join: no video came out")
+    t1 = time.time()
+    fitted = fit(ffmpeg_exe(), raw_mp4, out / "clip.mp4", tmp, o["maxMb"], w, h, o["fps"])
+    encode_s = time.time() - t1
+    render_s = max(float(m.get("render_s", 0)) for _d, m in parts) + join_s
+    meta = {"bytes": (out / "clip.mp4").stat().st_size, **fitted, "view": o["view"], "fps": o["fps"], "msaa": o["msaa"], "shadow": o["shadow"],
+            "render_s": round(render_s, 1), "encode_s": round(encode_s, 1), "gl": str(parts[0][1].get("gl", "?"))}
+    (out / "meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    for _d, m in parts:
+        print(f"join: shard {m['shard']} frames {m['first']}..{m['last']} render {m.get('render_s')} s on {m.get('cpu', '?')}", flush=True)
+    print(f"join: {sum(m['frames'] for _d, m in parts)} frames re-encoded + audio in {join_s:.0f}s", flush=True)
+    print(f"render: done {json.dumps(meta)}", flush=True)
+    return 0
+
+
+def plan(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--clip", required=True)
+    ap.add_argument("--opts", default=None)
+    ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--shards", type=int, required=True)
+    a = ap.parse_args(argv)
+    _names, o = read_opts(a.clip, a.opts, a.set, None)
+    print(len(shard_ranges(*clip_frames(Path(a.clip), o), a.shards, o["fps"])))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["probe"]:
         return probe()
+    if argv[:1] == ["plan"]:
+        return plan(argv[1:])
+    if argv[:1] == ["mojang"]:
+        import run_export
+        run_export.prepare(Path(os.environ["MINECRAFT_DIR"]).resolve())
+        return 0
     if not argv:
         raise SystemExit(__doc__)
     # A teleport can produce a pathological world region. Do not hold the one-at-a-time
@@ -314,7 +657,7 @@ def main(argv: list[str]) -> int:
     timer.daemon = True
     timer.start()
     try:
-        return render(argv)
+        return join(argv[1:]) if argv[:1] == ["join"] else render(argv)
     finally:
         timer.cancel()
 

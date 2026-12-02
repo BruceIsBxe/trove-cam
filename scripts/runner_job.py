@@ -5,7 +5,10 @@ PRIVACY: this repository is public, so is the Actions log. This script prints st
 (age, to .github/cam-runner-recipient.txt) carries the bot's address and a one-time token; both are masked at once and
 kept in a 0600 file under $RUNNER_TEMP, never in the log or in $GITHUB_ENV.
 
-  runner_job.py open <map|bundle|render>  decrypt + check the payload, write $RUNNER_TEMP/job.json, export KIT_SHA
+  runner_job.py open <map|bundle|render> [--inputs-only]
+                                          decrypt + check the payload, write $RUNNER_TEMP/job.json, export KIT_SHA;
+                                          --inputs-only keeps only the inputs' sha256 / bytes (no address, no token):
+                                          render.yml's shard and join jobs, which never talk to the bot
   runner_job.py prefetch [--cache <file>]  download only (no key needed): the ciphertext of every input of the job that is
                                           not in the kit cache file, all at once, to work/.prefetch-<name>.age. render.yml
                                           runs it in the background while the tools install; fetch then uses those files.
@@ -16,6 +19,14 @@ kept in a 0600 file under $RUNNER_TEMP, never in the log or in $GITHUB_ENV.
                                           --cache: use that ciphertext file when it is there (kit cache), else save the
                                           downloaded ciphertext there (it stays encrypted to this runner).
                                           A prefetched work/.prefetch-<name>.age is used first when it checks out.
+  runner_job.py stage <dir> [--cache <file>]
+                                          render.yml's fetch job: every input at once (kit from the cache when there),
+                                          each decrypted and checked as in fetch, then only its CIPHERTEXT (age to this
+                                          runner, exactly as the bot sent it) written to <dir>/<name>.age for the shard
+                                          jobs; the plaintext is dropped
+  runner_job.py unstage <dir> <name> <dest>
+                                          shard / join jobs: <dir>/<name>.age -> decrypt, check sha256 + size against the
+                                          payload, write <dest>. Never downloads (the bot allows 3 reads per input).
 Env: PAYLOAD, CAM_RUNNER_AGE_IDENTITY (repository secret), GITHUB_ENV, RUNNER_TEMP.
 """
 from __future__ import annotations
@@ -92,7 +103,7 @@ def check_payload(data: object, kind: str) -> dict:
     return {"kind": kind, "base": base, "token": token, "inputs": clean}
 
 
-def cmd_open(kind: str) -> None:
+def cmd_open(kind: str, inputs_only: bool = False) -> None:
     if kind not in KINDS:
         die("unknown kind")
     try:
@@ -117,6 +128,8 @@ def cmd_open(kind: str) -> None:
         job = check_payload(data, kind)
     except ValueError as e:
         die(f"payload rejected ({e})")
+    if inputs_only:
+        job = {"kind": job["kind"], "inputs": job["inputs"]}
     f = job_file()
     fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as out:
@@ -208,6 +221,39 @@ def cmd_fetch(name: str, dest: str, cache: str | None) -> None:
     staged.unlink(missing_ok=True)
 
 
+def cmd_stage(out: str, cache: str | None) -> None:
+    """All inputs concurrently (as fetch kit does), each checked; writes only their ciphertext to <out>/<name>.age."""
+    job = json.loads(job_file().read_text(encoding="utf-8"))
+    names = [n for n in ("kit", "world", "clip") if n in job["inputs"]]
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        fetched = list(pool.map(lambda n: checked_input(job, n, cache if n == "kit" else None), names))
+    Path(out).mkdir(parents=True, exist_ok=True)
+    for n, (blob, _plain) in zip(names, fetched):
+        part = Path(out) / f".{n}.age.part"
+        part.write_bytes(blob)
+        os.replace(part, Path(out) / f"{n}.age")
+    print(f"staged {len(names)} inputs (ciphertext only)", flush=True)
+
+
+def cmd_unstage(src: str, name: str, dest: str) -> None:
+    """A staged ciphertext -> its checked plaintext. No download: a bad or missing file fails the job."""
+    if not INPUT_NAME.fullmatch(name):
+        die("bad input name")
+    job = json.loads(job_file().read_text(encoding="utf-8"))
+    meta = job["inputs"].get(name)
+    f = Path(src) / f"{name}.age"
+    if meta is None:
+        die(f"{name}: not in this job")
+    if not f.is_file():
+        die(f"{name}: not staged")
+    plain = age_decrypt(f.read_bytes(), fatal=False)
+    if plain is None or hashlib.sha256(plain).hexdigest() != meta["sha256"] or len(plain) != meta["bytes"]:
+        die(f"{name}: staged copy does not match the payload")
+    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+    Path(dest).write_bytes(plain)
+    print(f"{name}: ok", flush=True)
+
+
 def cmd_prefetch(cache: str | None) -> None:
     """Downloads ciphertext only (no key in this process), concurrently. Never fails the job: fetch covers any gap."""
     job = json.loads(job_file().read_text(encoding="utf-8"))
@@ -237,13 +283,18 @@ def cmd_prefetch(cache: str | None) -> None:
 
 def main(argv: list[str]) -> None:
     if len(argv) >= 2 and argv[0] == "open":
-        return cmd_open(argv[1])
+        return cmd_open(argv[1], "--inputs-only" in argv[2:])
+    if len(argv) >= 2 and argv[0] == "stage":
+        return cmd_stage(argv[1], argv[argv.index("--cache") + 1] if "--cache" in argv else None)
+    if len(argv) == 4 and argv[0] == "unstage":
+        return cmd_unstage(argv[1], argv[2], argv[3])
     if argv[:1] == ["prefetch"]:
         return cmd_prefetch(argv[argv.index("--cache") + 1] if "--cache" in argv else None)
     if len(argv) >= 3 and argv[0] == "fetch":
         cache = argv[argv.index("--cache") + 1] if "--cache" in argv else None
         return cmd_fetch(argv[1], argv[2], cache)
-    die("usage: runner_job.py open <kind> | prefetch [--cache <file>] | fetch <name> <dest> [--cache <file>]")
+    die("usage: runner_job.py open <kind> [--inputs-only] | prefetch [--cache <file>] | fetch <name> <dest> [--cache <file>]"
+        " | stage <dir> [--cache <file>] | unstage <dir> <name> <dest>")
 
 
 if __name__ == "__main__":
