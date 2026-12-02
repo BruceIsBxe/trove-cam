@@ -26,6 +26,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 INPUT_NAME = re.compile(r"[a-z]{2,12}")
@@ -141,21 +142,17 @@ def download(job: dict, name: str) -> bytes:
     return data
 
 
-def cmd_fetch(name: str, dest: str, cache: str | None) -> None:
-    if not INPUT_NAME.fullmatch(name):
-        die("bad input name")
-    job = json.loads(job_file().read_text(encoding="utf-8"))
-    meta = job["inputs"].get(name)
-    if not meta:
-        die(f"{name}: not in this job")
+def checked_input(job: dict, name: str, cache: str | None = None, staged: Path | None = None) -> tuple[bytes, bytes]:
+    meta = job["inputs"][name]
     blob = None
-    if cache and Path(cache).is_file():
-        blob = Path(cache).read_bytes()
+    source = staged if staged and staged.is_file() else Path(cache) if cache and Path(cache).is_file() else None
+    if source:
+        blob = source.read_bytes()
         plain = age_decrypt(blob)
-        if hashlib.sha256(plain).hexdigest() != meta["sha256"]:
+        if hashlib.sha256(plain).hexdigest() != meta["sha256"] or len(plain) != meta["bytes"]:
             blob = None  # stale cache entry: fetch it
         else:
-            print(f"{name}: from cache")
+            print(f"{name}: {'prefetched' if source == staged else 'from cache'}", flush=True)
     if blob is None:
         blob = download(job, name)
         plain = age_decrypt(blob)
@@ -164,9 +161,36 @@ def cmd_fetch(name: str, dest: str, cache: str | None) -> None:
         if cache:
             Path(cache).parent.mkdir(parents=True, exist_ok=True)
             Path(cache).write_bytes(blob)
-        print(f"{name}: fetched ({len(plain) // 1024} KB)")
+        print(f"{name}: fetched ({len(plain) // 1024} KB)", flush=True)
+    return blob, plain
+
+
+def cmd_fetch(name: str, dest: str, cache: str | None) -> None:
+    if not INPUT_NAME.fullmatch(name):
+        die("bad input name")
+    job = json.loads(job_file().read_text(encoding="utf-8"))
+    if name not in job["inputs"]:
+        die(f"{name}: not in this job")
+    stage_dir = Path("work")
+    if name == "kit":
+        # The workflows call fetch kit, world, clip in sequence. Fetch them together here so a slow
+        # connection to the bot costs one wait instead of three; stage only ciphertext in work/.
+        names = [n for n in ("kit", "world", "clip") if n in job["inputs"]]
+        with ThreadPoolExecutor(max_workers=len(names)) as pool:
+            fetched = list(pool.map(lambda n: checked_input(job, n, cache if n == "kit" else None), names))
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        for n, (blob, plain) in zip(names, fetched):
+            if n == "kit":
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(plain)
+            else:
+                (stage_dir / f".prefetch-{n}.age").write_bytes(blob)
+        return
+    staged = stage_dir / f".prefetch-{name}.age"
+    _, plain = checked_input(job, name, staged=staged)
     Path(dest).parent.mkdir(parents=True, exist_ok=True)
     Path(dest).write_bytes(plain)
+    staged.unlink(missing_ok=True)
 
 
 def main(argv: list[str]) -> None:
