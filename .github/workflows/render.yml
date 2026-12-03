@@ -21,10 +21,12 @@ run-name: render ${{ inputs.job_id }}
 #   1: the single `render` job below, exactly as before.
 #   N > 1: `fetch` (the only job that talks to the bot) gets the inputs once and hands on their CIPHERTEXT (age to this
 #   runner, as the bot sent it) as artifact inputs-<job>; N `shard` jobs start at once, install their tools meanwhile,
-#   then each renders its own frame range (scripts/run_render.py --shard: render_clip.py runs over the whole clip so
-#   every frame comes out exactly as in one run, only the frames before its range skip OpenGL) into a lossless file, age
-#   to this runner, artifact part-<job>-<i>; `join` (also started at once) puts the frames through render_clip.py's own
-#   x264 command and audio mux and the same fit() (<= 9 MiB), and uploads result-<job> + log-<job> exactly as before.
+#   then each renders its own frame range (scripts/run_render.py --shard) through render_clip.py's own x264 command into
+#   a video segment, age to this runner, artifact part-<job>-<i>; the last shard also makes the sound. Every frame comes
+#   out exactly as in one run: with a v1 kit render_clip.py runs over the whole clip and only the frames before the range
+#   skip OpenGL; a v2 kit (cliprender v2.8, overlay v2) renders --frames A:B of its plan itself. `join` (also started at
+#   once) concatenates the segments without re-encoding, muxes the sound, runs the same fit() (<= 9 MiB), and uploads
+#   result-<job> + log-<job> exactly as before.
 #   A clip uses fewer shards when it is short (at least 7.5 s each). Artifacts in a run: N + 3 <= 19 (the bot lists 20).
 #   Shards and join wait for artifacts with scripts/run_artifacts.py (GITHUB_TOKEN, actions: read) and fail at once when
 #   the job that should make one has ended without it. Every job's renderer output reaches the join's encrypted log.
@@ -378,8 +380,8 @@ jobs:
             if "${RUN[@]}" python3 -u scripts/run_render.py work/kit --clip work/clip/clip.json.gz --skins work/clip/skins \
                 --world-db work/world/db --cache work/cache --out out/part --tmp work/tmp --opts work/clip/render.json "${SETS[@]}" \
                 --shard "$SHARD" --shards "$SHARDS" 2>&1 \
-                | tee -a out/log/render.log | { grep --line-buffered -oE '^(\[cliprender\] (frame [0-9]+/[0-9]+ \([0-9]+s\)|meshed [0-9]+ sections \([0-9.]+s\))|render: shard [0-9/]+, frames [0-9.]+ of [0-9.]+|render: shard done [0-9]+ frames in [0-9]+s|render: shard [0-9]+ idle.*)' || true; }; then
-              cp work/tmp/render.coverage.json out/log/ 2>/dev/null || true
+                | tee -a out/log/render.log | { grep --line-buffered -oE '^(\[cliprender\] (frame [0-9]+/[0-9]+ \([0-9]+s\)|meshed [0-9]+ sections \([0-9.]+s\))|render: kit v2, plan [0-9]+ frames \([0-9.]+ s\)|render: shard [0-9/]+, frames [0-9.]+ of [0-9.]+|render: shard done [0-9]+ frames in [0-9]+s(, audio [0-9.]+s)?|render: shard [0-9]+ idle.*)' || true; }; then
+              cp work/tmp/*.coverage.json out/log/ 2>/dev/null || true
               echo "shard ok in $(( $(date +%s) - T0 )) s"
               exit 0
             fi
@@ -524,7 +526,7 @@ jobs:
           set -o pipefail
           if python3 -u scripts/run_render.py join --clip work/clip/clip.json.gz --opts work/clip/render.json "${SETS[@]}" \
               --shards "$SHARDS" --parts work/parts --out out/result --tmp work/tmp ${TROVE_JOIN_MD5:+--md5 out/log/frames.md5} 2>&1 \
-              | tee out/log/join.log | { grep --line-buffered -oE '^join: (shard [0-9]+ frames [0-9.]+ render [0-9.]+ s|[0-9]+ frames re-encoded.*)' || true; } \
+              | tee out/log/join.log | { grep --line-buffered -oE '^join: (shard [0-9]+ frames [0-9.]+ render [0-9.]+ s( \+ audio [0-9.]+ s)?|[0-9]+ frames joined.*)' || true; } \
               && [ -s out/result/clip.mp4 ] && [ -f out/result/meta.json ]; then
             python3 -c "import json,sys; m=json.load(open('out/result/meta.json')); print('render ok:', ', '.join(f'{k} {m[k]}' for k in ('bytes','seconds','width','height','view','fps','msaa','shadow','passes','render_s','encode_s','gl') if k in m))"
             echo "join $(( $(date +%s) - T0 )) s"

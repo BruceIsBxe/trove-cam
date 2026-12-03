@@ -47,6 +47,46 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(run_render.shard_ranges(0, 600 * 30, 40, 30)), run_render.MAX_SHARDS)
         self.assertEqual(run_render.shard_ranges(5, 5, 4, 24), [(5, 5)])
 
+    def test_v2_ranges_are_even_with_a_lighter_last_shard_and_counts_come_from_the_clip(self):
+        r = run_render.even_ranges(1944, 4)
+        self.assertEqual((r[0][0], r[-1][1]), (0, 1944))
+        self.assertTrue(all(b == c for (_a, b), (c, _d) in zip(r, r[1:])))
+        sizes = [b - a for a, b in r]
+        self.assertLessEqual(max(sizes[:-1]) - min(sizes[:-1]), 1)
+        self.assertAlmostEqual(sizes[-1] / sizes[0], run_render.AUDIO_SHARE, delta=0.01)
+        self.assertEqual(run_render.even_ranges(100, 1), [(0, 100)])
+        self.assertEqual(run_render.even_ranges(2, 4), [(0, 2)])
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = clip_file(Path(tmp), 1200)
+            o = {"fps": 30, "start": None, "end": None}
+            self.assertEqual(run_render.clip_shards(clip, o, 4), 4)
+            self.assertEqual(run_render.clip_shards(clip, {**o, "end": 14}, 4), 1)
+            self.assertEqual(run_render.clip_shards(clip, o, 1), 1)
+
+    def test_check_parts_wants_k_contiguous_ranges_of_one_plan(self):
+        def m(i, a, b, **kw):
+            return {"shard": i, "shards": 3, "first": a, "last": b, "frames": b - a, "span": [0, 90], "kit": "v2", "encoder": ["x"], **kw}
+        good = [m(0, 0, 30), m(1, 30, 60), m(2, 60, 90)]
+        self.assertEqual(run_render.check_parts(good, 3), (0, 90))
+        for bad in ([m(0, 0, 30), m(1, 31, 60), m(2, 60, 90)], [m(0, 0, 30), m(1, 30, 60)], [m(0, 0, 30), m(1, 30, 60), m(2, 60, 89)],
+                    [m(0, 0, 30), m(1, 30, 60, encoder=["y"]), m(2, 60, 90)], [m(0, 0, 30), m(1, 30, 60, kit="v1"), m(2, 60, 90)],
+                    [m(0, 0, 30), m(1, 30, 60, frames=29), m(2, 60, 90)]):
+            with self.assertRaises(SystemExit):
+                run_render.check_parts(bad, 3)
+
+    def test_kit_version_and_summary_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "render_clip.py").write_text('ap.add_argument("--frames")\nap.add_argument("--print-plan")\nap.add_argument("--audio-only")\n')
+            self.assertTrue(run_render.kit_v2(t))
+            (t / "render_clip.py").write_text('ap.add_argument("--stills")\n')
+            self.assertFalse(run_render.kit_v2(t))
+            (t / "s.json").write_text(json.dumps({"v": 1, "maxReach": 3.4}))
+            self.assertEqual(run_render.safe_summary(t / "s.json", ["Alpha", "Bravo"]), {"v": 1, "maxReach": 3.4})
+            (t / "s.json").write_text(json.dumps({"v": 1, "why": "bravo hit"}))
+            self.assertIsNone(run_render.safe_summary(t / "s.json", ["Alpha", "Bravo"]))
+            self.assertIsNone(run_render.safe_summary(t / "missing.json", []))
+
     def test_fill_only_replaces_placeholders(self):
         self.assertEqual(run_render.fill(["{ffmpeg}", "-i", "{video}", "{x}", "-r", "24.0", "{out}"], ffmpeg="ff", video=Path("v.mp4"), out="o"),
                          ["ff", "-i", "v.mp4", "{x}", "-r", "24.0", "o"])
@@ -71,6 +111,27 @@ class FakeOverlay:
     def draw(self, t, show_cards=True):
         FakeOverlay.draws.append(t)
         return "real"
+
+
+def fake_render_clip_v2(fps: float, n_frames: int):
+    """A v2 render_clip.py stand-in: --frames A:B renders only A..B (every frame a function of its index)."""
+    mod = types.SimpleNamespace(subprocess=subprocess)
+
+    def main():
+        import sys
+        a = sys.argv
+        lo, hi = (int(x) for x in a[a.index("--frames") + 1].split(":")) if "--frames" in a else (0, n_frames)
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "4x2", "-r", str(fps), "-i", "-",
+               "-vf", "vflip", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "900k", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+               a[a.index("--out") + 1]]
+        proc = mod.subprocess.Popen(cmd, stdin=mod.subprocess.PIPE)
+        for k in range(lo, hi):
+            proc.stdin.write(bytes([k % 251]) * 24)
+        proc.stdin.close()
+        proc.wait()
+
+    mod.main = main
+    return mod
 
 
 def fake_render_clip(fps: float, start_f: int, n_frames: int, wav: Path):
@@ -110,15 +171,23 @@ class ShardHarnessTests(unittest.TestCase):
         saved = (FakeRenderer.render, FakeRenderer.finish, FakeOverlay.draw)
         written = []
 
+        cmds = []
+
         class Enc:
-            def __init__(self, *a, **kw):
+            returncode = 0
+
+            def __init__(self, cmd, *a, **kw):
+                cmds.append(cmd)
                 self.stdin = types.SimpleNamespace(write=written.append, close=lambda: None)
 
             def wait(self):
                 return 0
 
+            def poll(self):
+                return 0
+
         try:
-            shard = run_render.Shard(index, ranges, start_f, tmp / f"part{index}", "ff", 24.0)
+            shard = run_render.Shard(index, ranges, start_f, tmp / f"part{index}", 24.0)
             shard.install(mod, renderer, overlay)
             with patch.object(run_render.subprocess, "Popen", Enc):
                 try:
@@ -128,6 +197,9 @@ class ShardHarnessTests(unittest.TestCase):
                 shard.close()
         finally:
             FakeRenderer.render, FakeRenderer.finish, FakeOverlay.draw = saved
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0][-1], str(tmp / f"part{index}" / "video.mp4"))  # render_clip.py's own x264, into the segment
+        self.assertEqual(cmds[0][1:-1], shard.encoder[1:-1])
         return shard, written
 
     def test_shards_draw_only_their_frames_but_advance_every_frame(self):
@@ -165,6 +237,77 @@ class ShardHarnessTests(unittest.TestCase):
         floor = int(29 * 20.0 / 24.0)
         self.assertTrue(real and min(int(t) for t in real) >= floor)
         self.assertEqual(len(real), sum(1 for fi in range(0, 60) if int(fi * 20.0 / 24.0) >= floor))
+
+
+class ShardV2Tests(unittest.TestCase):
+    def test_a_v2_shard_only_adds_the_md5_and_keeps_the_kits_encoder(self):
+        mod = fake_render_clip_v2(30.0, 90)
+        written, cmds = [], []
+
+        class Enc:
+            returncode = 0
+
+            def __init__(self, cmd, *a, **kw):
+                cmds.append(cmd)
+                self.stdin = types.SimpleNamespace(write=written.append, close=lambda: None)
+
+            def wait(self):
+                return 0
+
+        ranges = run_render.even_ranges(90, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = ranges[1]
+            shard = run_render.Shard(1, ranges, a, Path(tmp), 30.0, gate=False)
+            shard.install(mod)
+            with patch.object(run_render.subprocess, "Popen", Enc):
+                run_render.run_main(mod, ["--out", str(Path(tmp) / "seg.mp4"), "--frames", f"{a}:{b}", "--audio", "0"])
+                shard.close()
+        self.assertEqual(cmds[0][-1], str(Path(tmp) / "seg.mp4"))
+        self.assertEqual(written, [bytes([k % 251]) * 24 for k in range(a, b)])
+        self.assertEqual(shard.md5, [hashlib.md5(x).hexdigest() for x in written])
+
+
+class JoinTests(unittest.TestCase):
+    """The real ffmpeg: three x264 segments + an AAC track -> one MP4 with every frame, the sound, and meta.json."""
+
+    def test_segments_join_without_re_encoding(self):
+        try:
+            import imageio_ffmpeg
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:  # noqa: BLE001
+            self.skipTest("no ffmpeg")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            clip = clip_file(t, 600)  # 30 s at 30 fps; a v2 plan of 960 frames (poster + replay)
+            ranges = run_render.even_ranges(960, 3)
+            enc = ["{ffmpeg}", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x36", "-r", "30.0", "-i", "-",
+                   "-vf", "vflip", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "200k", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                   "{video}"]
+            for i, (a, b) in enumerate(ranges):
+                d = t / "parts" / str(i)
+                d.mkdir(parents=True)
+                frames = b"".join(bytes([(k * 7) % 256]) * (64 * 36 * 3) for k in range(a, b))
+                subprocess.run(run_render.fill(enc, ffmpeg=ff, video=d / "video.mp4"), input=frames, check=True)
+                (d / "shard.json").write_text(json.dumps({"shard": i, "shards": 3, "first": a, "last": b, "frames": b - a, "span": [0, 960],
+                                                          "kit": "v2", "encoder": enc, "render_s": 1.0, "gl": "test",
+                                                          "md5": [str(k) for k in range(a, b)]}))
+            last = t / "parts" / "2"
+            subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=32", "-c:a", "aac",
+                            "-b:a", "160k", str(last / "audio.m4a")], check=True)
+            (last / "audio.summary.json").write_text(json.dumps({"v": 1, "maxReach": 3.1}))
+            args = ["--clip", str(clip), "--set", "fps=30", "--set", "size=640x360", "--shards", "3", "--parts", str(t / "parts")]
+            rc = run_render.join([*args, "--out", str(t / "out"), "--tmp", str(t / "tmp"), "--md5", str(t / "frames.md5")])
+            self.assertEqual(rc, 0)
+            meta = json.loads((t / "out" / "meta.json").read_text())
+            self.assertAlmostEqual(meta["seconds"], 32.0, delta=0.1)
+            self.assertEqual(meta["summary"], {"v": 1, "maxReach": 3.1})
+            self.assertEqual(run_render.packets(ff, t / "out" / "clip.mp4"), 960)
+            r = subprocess.run([ff, "-hide_banner", "-i", str(t / "out" / "clip.mp4")], capture_output=True, text=True)
+            self.assertIn("Audio: aac", r.stderr)
+            self.assertEqual((t / "frames.md5").read_text().split(), [str(k) for k in range(960)])
+            (t / "parts" / "1" / "video.mp4").unlink()
+            with self.assertRaises(SystemExit):
+                run_render.join([*args, "--out", str(t / "out2"), "--tmp", str(t / "tmp2")])
 
 
 class StageTests(unittest.TestCase):
