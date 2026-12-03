@@ -28,6 +28,13 @@ run-name: render ${{ inputs.job_id }}
 #   once) concatenates the segments without re-encoding, muxes the sound, runs the same fit() (<= 9 MiB), and uploads
 #   result-<job> + log-<job> exactly as before.
 #   A clip uses fewer shards when it is short (at least 7.5 s each). Artifacts in a run: N + 3 <= 19 (the bot lists 20).
+# QUALITY (2026-12-02): repository variable RENDER_SET (space-separated key=value: size, fps, msaa, shadow, preset,
+#   layout) sets the render for every job. Unset, the split jobs use 960x540, 30 fps, no MSAA, shadow map 1024 and
+#   x264 preset medium (shards encode in the renderer's frame pipe); the single job keeps its old settings (540p 24 fps,
+#   no MSAA, shadow 512, veryfast). Measured on the 60 s selftest clip: 1280x720 at the 9 MiB budget (~1.1 Mbit/s) is
+#   starved (smeared textures in motion; SSIM below 540p's on the same frames); MSAA 4 doubles a frame's CPU cost
+#   (4 shards ~5 min, 8 shards ~3.3 min). Higher quality, slower: RENDER_SET='size=960x540 fps=30 msaa=4 shadow=1024
+#   preset=medium' with RENDER_SHARDS=8. Today's look: RENDER_SET='fps=24 msaa=0 shadow=512'.
 #   Shards and join wait for artifacts with scripts/run_artifacts.py (GITHUB_TOKEN, actions: read) and fail at once when
 #   the job that should make one has ended without it. Every job's renderer output reaches the join's encrypted log.
 
@@ -286,7 +293,7 @@ jobs:
         shard: ${{ fromJSON('{"1":[0],"2":[0,1],"3":[0,1,2],"4":[0,1,2,3],"5":[0,1,2,3,4],"6":[0,1,2,3,4,5],"7":[0,1,2,3,4,5,6],"8":[0,1,2,3,4,5,6,7],"9":[0,1,2,3,4,5,6,7,8],"10":[0,1,2,3,4,5,6,7,8,9],"11":[0,1,2,3,4,5,6,7,8,9,10],"12":[0,1,2,3,4,5,6,7,8,9,10,11],"13":[0,1,2,3,4,5,6,7,8,9,10,11,12],"14":[0,1,2,3,4,5,6,7,8,9,10,11,12,13],"15":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"16":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}')[vars.RENDER_SHARDS || '4'] || fromJSON('[0,1,2,3]') }}
     env:
       MINECRAFT_DIR: ${{ github.workspace }}/../mojang
-      RENDER_SET: ${{ vars.RENDER_SET || 'fps=30 msaa=4 shadow=1024' }}
+      RENDER_SET: ${{ vars.RENDER_SET || 'size=960x540 fps=30 msaa=0 shadow=1024 preset=medium' }}
     steps:
       - name: Check inputs
         env:
@@ -421,7 +428,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 26
     env:
-      RENDER_SET: ${{ vars.RENDER_SET || 'fps=30 msaa=4 shadow=1024' }}
+      RENDER_SET: ${{ vars.RENDER_SET || 'size=960x540 fps=30 msaa=0 shadow=1024 preset=medium' }}
     steps:
       - name: Check inputs
         env:

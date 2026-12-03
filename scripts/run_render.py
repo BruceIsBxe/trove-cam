@@ -252,6 +252,9 @@ MIN_SHARD_S = 7.5  # shorter shards spend more of their time setting the scene u
 # v1 kits: a shard runs every frame before its range without OpenGL (poses, overlay, particles): that costs about this
 # much of a drawn frame, so later shards get slightly fewer frames.
 WARM_COST = 0.1
+# With MSAA (and the bigger shadow map) a drawn frame costs ~3x more and the warm-up stays the same: selftest 2026-12-02,
+# 540p30 msaa 4 shadow 1024, 4 shards at 0.1 took 249 / 177 / 143 / 147 s (the first one overloaded).
+WARM_COST_MSAA = 0.03
 # v2 kits: every frame is a function of its index (24 frames of pre-roll), so the ranges are even, except that the last
 # shard also makes the whole sound track (--audio-only, about 7 s) and gets this share of a range.
 AUDIO_SHARE = 0.9
@@ -609,7 +612,7 @@ def render_shard(index: int, k: int, mod, renderer, args: list[str], o: dict, ou
         ranges = even_ranges(span[1], k)
     else:
         span = clip_frames(clip, o)
-        ranges = shard_ranges(span[0], span[1], k, fps)
+        ranges = shard_ranges(span[0], span[1], k, fps, WARM_COST_MSAA if o["msaa"] else WARM_COST)
     if len(ranges) != k:
         raise SystemExit(f"render: {len(ranges)} ranges for {k} shards")
     first, last = ranges[index]
