@@ -219,15 +219,16 @@ def clip_names(clip: Path) -> list[str]:
     return [str(a.get("name", "")) for a in doc.get("actors", []) if isinstance(a, dict) and a.get("name")]
 
 
-def source_video_kbps(clip: Path, start: float | None, end: float | None, max_mb: float) -> int:
-    """Budget the first encode for Discord. Leave room for the renderer's 160k AAC and MP4 overhead."""
+def source_video_kbps(clip: Path, start: float | None, end: float | None, max_mb: float, extra_s: float = 0.0) -> int:
+    """Budget the first encode for Discord. Leave room for the renderer's 160k AAC and MP4 overhead (and extra_s: the
+    segments of a split render, see SEGMENT_S)."""
     doc = json.loads(gzip.decompress(clip.read_bytes()).decode("utf-8"))
     seconds = max(1.0, float(doc["length"]) / 20.0)
     if end is not None:
         seconds = min(seconds, end)
     if start is not None:
         seconds = max(1.0, seconds - start)
-    return max(MIN_VKBPS, int(video_kbps(seconds, max_mb) * 0.9))
+    return max(MIN_VKBPS, int(video_kbps(seconds + extra_s, max_mb) * 0.9))
 
 
 def read_opts(clip: str, opts: str | None, sets: list[str], max_mb: float | None) -> tuple[list[str], dict]:
@@ -254,6 +255,10 @@ WARM_COST = 0.1
 # v2 kits: every frame is a function of its index (24 frames of pre-roll), so the ranges are even, except that the last
 # shard also makes the whole sound track (--audio-only, about 7 s) and gets this share of a range.
 AUDIO_SHARE = 0.9
+# Every segment of a split render starts with a key frame and a full x264 rate buffer, so k segments come out bigger
+# than one encode (selftest, 60 s at 1038k: 4 segments +0.7 %, 8 segments +3.3 %). Budget this many seconds more per
+# extra segment so the joined video still fits without fit()'s two-pass re-encode.
+SEGMENT_S = 0.5
 
 
 def kit_v2(tool: Path) -> bool:
@@ -567,10 +572,10 @@ def render(argv: list[str]) -> int:
         args += ["--layout", o["layout"]]
     plan_ = kit_plan(mod, [*args, "--out", str(tmp / "plan.mp4")], tmp) if v2 else None
     if plan_:  # the poster and the replay make the video longer than the clip: budget on the plan's length
-        raw_kbps = max(MIN_VKBPS, int(video_kbps(float(plan_["seconds"]), o["maxMb"]) * 0.9))
+        raw_kbps = max(MIN_VKBPS, int(video_kbps(float(plan_["seconds"]) + SEGMENT_S * (k - 1), o["maxMb"]) * 0.9))
         print(f"render: kit v2, plan {plan_['frames']} frames ({plan_['seconds']} s)", flush=True)
     else:
-        raw_kbps = source_video_kbps(Path(a.clip), o["start"], o["end"], o["maxMb"])
+        raw_kbps = source_video_kbps(Path(a.clip), o["start"], o["end"], o["maxMb"], SEGMENT_S * (k - 1))
     args += ["--vbitrate", f"{raw_kbps}k"]
     if split:
         return render_shard(a.shard or 0, k, mod, renderer, args, o, out, tmp, plan_, Path(a.clip))
