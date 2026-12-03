@@ -35,7 +35,8 @@ Split render (render.yml with RENDER_SHARDS > 1, 2026-12-02): N runners render o
 
 render.json (optional, inside the encrypted clip input, written by the bot):
   {"view": "auto" | "split" | "server" | "player", "viewOf": <player name or null>, "maxMb": 9.0,
-   "size": "1280x720", "fps": 30, "msaa": 4, "shadow": 1024, "start": <seconds>, "end": <seconds>, "layout": "v2" | "v1"}
+   "size": "1280x720", "fps": 30, "msaa": 4, "shadow": 1024, "start": <seconds>, "end": <seconds>, "layout": "v2" | "v1",
+   "preset": "veryfast" (x264 preset of the renderer's own encode: veryfast .. slow)}
   --set key=value (the workflow's CPU settings) wins over render.json.
   auto = SERVER | <viewOf>'s view side by side when the clip has two or more players, else the server view alone.
 
@@ -61,6 +62,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 VIEWS = ("auto", "split", "server", "player")
+PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow")
 SIZE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 AUDIO_KBPS = 96
 MUX_KBPS = 8  # mp4 container overhead, generous for these lengths
@@ -122,9 +124,10 @@ def clean_opts(raw: object, names: list[str]) -> dict:
         view = "split" if len(names) >= 2 else "server"
     if view == "split" and len(names) < 2:
         view = "server"
+    preset = o.get("preset") if o.get("preset") in PRESETS else "veryfast"  # render_clip.py's x264 preset (in the frame pipe)
     layout = o.get("layout") if o.get("layout") in ("v1", "v2") else None  # v2 kits only (cliprender --layout); None = the kit's default
     return {"view": view, "viewOf": view_of, "maxMb": max_mb, "size": size, "fps": fps, "msaa": msaa, "shadow": shadow, "start": start, "end": end,
-            "layout": layout}
+            "preset": preset, "layout": layout}
 
 
 def parse_sets(items: list[str]) -> dict:
@@ -549,7 +552,7 @@ def render(argv: list[str]) -> int:
         renderer.Renderer.__init__.__defaults__ = (d[0], o["shadow"])
     raw_mp4 = tmp / "render.mp4"
     args = ["--clip", a.clip, "--skins", a.skins, "--world-db", a.world_db, "--cache", a.cache,
-            "--fps", str(o["fps"]), "--size", o["size"], "--msaa", str(o["msaa"]), "--preset", "veryfast", "--tmp", str(tmp / "cliprender")]
+            "--fps", str(o["fps"]), "--size", o["size"], "--msaa", str(o["msaa"]), "--preset", o["preset"], "--tmp", str(tmp / "cliprender")]
     if o["view"] == "split":
         args.append("--split")
     elif o["view"] == "player":
